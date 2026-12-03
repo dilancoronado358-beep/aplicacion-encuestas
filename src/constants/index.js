@@ -174,12 +174,15 @@ export const getStatusOptions = (formConfigOrLabels = null) => {
 };
 
 export const DEFAULT_FORM_CONFIG = {
-  version: 3,
+  version: 4,
   projectName: 'Toma de Datos en Tiempo Real · ENSING',
   projectDescription: 'Levantamiento georreferenciado de campo administrado dinámicamente desde el centro de control ENSING.',
   classificationTitle: 'Clasificación · ENSING',
   showMapLegend: true,
   showLiveOperatorInLegend: true,
+  showPointIdentity: false,
+  showPhotoSection: false,
+  showQuickIncidence: false,
   updatedAt: null,
   classifications: DEFAULT_CLASSIFICATIONS.map((c) => ({ ...c })),
   statusLabels: {

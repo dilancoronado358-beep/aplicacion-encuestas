@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS public.preguntas_ensing (
 
 COMMENT ON TABLE public.preguntas_ensing IS 'Listado relacional de preguntas del formulario activo ENSING';
 
--- 3. COLUMNAS COMPLEMENTARIAS EN TABLA DE REGISTROS (SIN ROMPER DATOS EXISTENTES)
+-- 3. COLUMNAS COMPLEMENTARIAS EN TABLA DE REGISTROS Y FORMULARIOS (SIN ROMPER DATOS EXISTENTES)
+ALTER TABLE public.formularios_ensing ADD COLUMN IF NOT EXISTS opciones_formulario JSONB NOT NULL DEFAULT '{"showPointIdentity":false,"showPhotoSection":false,"showQuickIncidence":false}'::jsonb;
 ALTER TABLE public.encuestas ADD COLUMN IF NOT EXISTS formulario_id UUID;
 ALTER TABLE public.encuestas ADD COLUMN IF NOT EXISTS gps_accuracy NUMERIC;
 ALTER TABLE public.encuestas ADD COLUMN IF NOT EXISTS gps_source TEXT DEFAULT 'gnss';

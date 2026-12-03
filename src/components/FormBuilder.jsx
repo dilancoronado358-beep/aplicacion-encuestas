@@ -54,6 +54,9 @@ const buildDraft = (cfg) => ({
       : DEFAULT_FORM_CONFIG.classificationTitle,
   showMapLegend: cfg?.showMapLegend !== false,
   showLiveOperatorInLegend: cfg?.showLiveOperatorInLegend !== false,
+  showPointIdentity: Boolean(cfg?.showPointIdentity),
+  showPhotoSection: Boolean(cfg?.showPhotoSection),
+  showQuickIncidence: Boolean(cfg?.showQuickIncidence),
   classifications: getClassificationsList(cfg, { includeHidden: true }).map((c) => ({
     id: c.id,
     label: c.label,
@@ -274,6 +277,9 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
     const cleaned = {
       ...draft,
       classificationTitle: (draft.classificationTitle || 'Clasificación · ENSING').trim(),
+      showPointIdentity: Boolean(draft.showPointIdentity),
+      showPhotoSection: Boolean(draft.showPhotoSection),
+      showQuickIncidence: Boolean(draft.showQuickIncidence),
       classifications: cleanedClassifications,
       statusLabels,
       questions: draft.questions.map((q) => ({
@@ -465,6 +471,59 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
                 placeholder="Instrucción breve visible en la portada móvil..."
                 style={S.input}
               />
+            </div>
+          </div>
+
+          {/* Bloques opcionales del formulario de campo (apagados por defecto) */}
+          <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #f4f4f5' }}>
+            <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.09em', marginBottom: 8 }}>
+              Bloques Opcionales del Formulario (elija solo los que necesite mostrar al operador)
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
+              <label style={{ ...S.checkboxCard, height: 'auto', padding: '9px 11px', alignItems: 'flex-start' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.showPointIdentity)}
+                  onChange={(e) => updateDraft((p) => ({ ...p, showPointIdentity: e.target.checked }))}
+                  style={{ width: 14, height: 14, accentColor: '#18181b', marginTop: 2, flexShrink: 0 }}
+                />
+                <span>
+                  <strong style={{ display: 'block', fontSize: '0.74rem', color: '#18181b' }}>Identificación del punto y fecha</strong>
+                  <span style={{ display: 'block', fontSize: '0.65rem', color: '#71717a', fontWeight: 400, marginTop: 1 }}>
+                    Referencia, Zona/Sector y Fecha/Hora manual
+                  </span>
+                </span>
+              </label>
+
+              <label style={{ ...S.checkboxCard, height: 'auto', padding: '9px 11px', alignItems: 'flex-start' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.showPhotoSection)}
+                  onChange={(e) => updateDraft((p) => ({ ...p, showPhotoSection: e.target.checked }))}
+                  style={{ width: 14, height: 14, accentColor: '#18181b', marginTop: 2, flexShrink: 0 }}
+                />
+                <span>
+                  <strong style={{ display: 'block', fontSize: '0.74rem', color: '#18181b' }}>Evidencia fotográfica fija</strong>
+                  <span style={{ display: 'block', fontSize: '0.65rem', color: '#71717a', fontWeight: 400, marginTop: 1 }}>
+                    Bloque fijo para Tomar / Subir foto (o agréguela como pregunta)
+                  </span>
+                </span>
+              </label>
+
+              <label style={{ ...S.checkboxCard, height: 'auto', padding: '9px 11px', alignItems: 'flex-start' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.showQuickIncidence)}
+                  onChange={(e) => updateDraft((p) => ({ ...p, showQuickIncidence: e.target.checked }))}
+                  style={{ width: 14, height: 14, accentColor: '#18181b', marginTop: 2, flexShrink: 0 }}
+                />
+                <span>
+                  <strong style={{ display: 'block', fontSize: '0.74rem', color: '#18181b' }}>Registro rápido de incidencia</strong>
+                  <span style={{ display: 'block', fontSize: '0.65rem', color: '#71717a', fontWeight: 400, marginTop: 1 }}>
+                    Botones directos de Ausente y No Aplica
+                  </span>
+                </span>
+              </label>
             </div>
           </div>
         </div>

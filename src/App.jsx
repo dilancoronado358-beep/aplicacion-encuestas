@@ -1123,43 +1123,45 @@ export default function App() {
             })()}
 
             <div style={{ flex: 1, overflowY: 'auto', paddingRight: 4, display: 'flex', flexDirection: 'column', gap: 9 }} className="custom-scrollbar">
-              {/* Identificación del Punto */}
-              <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 2, padding: '12px 13px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.09em' }}>
-                  Identificación del Punto y Fecha
-                </div>
-                <div className="field-id-grid">
-                  <div>
-                    <label style={S.miniLabel}>Referencia / Punto</label>
-                    <input
-                      type="text"
-                      style={S.inputPlain}
-                      placeholder="Ej. Cliente / Código"
-                      value={formData.referencia}
-                      onChange={(e) => setField('referencia', e.target.value)}
-                    />
+              {/* Identificación del Punto (solo si el administrador la activa) */}
+              {formConfig?.showPointIdentity === true && (
+                <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 4, padding: '12px 13px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.09em' }}>
+                    Identificación del Punto y Fecha
+                  </div>
+                  <div className="field-id-grid">
+                    <div>
+                      <label style={S.miniLabel}>Referencia / Punto</label>
+                      <input
+                        type="text"
+                        style={S.inputPlain}
+                        placeholder="Ej. Cliente / Código"
+                        value={formData.referencia}
+                        onChange={(e) => setField('referencia', e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label style={S.miniLabel}>Zona / Sector (Opcional)</label>
+                      <input
+                        type="text"
+                        style={S.inputPlain}
+                        placeholder="Ej. Zona Norte"
+                        value={formData.zona}
+                        onChange={(e) => setField('zona', e.target.value)}
+                      />
+                    </div>
                   </div>
                   <div>
-                    <label style={S.miniLabel}>Zona / Sector (Opcional)</label>
+                    <label style={S.miniLabel}>Fecha y Hora</label>
                     <input
-                      type="text"
+                      type="datetime-local"
                       style={S.inputPlain}
-                      placeholder="Ej. Zona Norte"
-                      value={formData.zona}
-                      onChange={(e) => setField('zona', e.target.value)}
+                      value={formData.fecha || getLocalDatetimeString()}
+                      onChange={(e) => setField('fecha', e.target.value)}
                     />
                   </div>
                 </div>
-                <div>
-                  <label style={S.miniLabel}>Fecha y Hora</label>
-                  <input
-                    type="datetime-local"
-                    style={S.inputPlain}
-                    value={formData.fecha || getLocalDatetimeString()}
-                    onChange={(e) => setField('fecha', e.target.value)}
-                  />
-                </div>
-              </div>
+              )}
 
               {/* Preguntas dinámicas */}
               {activeQuestions.length === 0 ? (
@@ -1180,26 +1182,28 @@ export default function App() {
                 activeQuestions.map((q, idx) => renderDynamicQuestion(q, idx))
               )}
 
-              {/* Evidencia Fotográfica (Tomar o Subir Foto) */}
-              <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 4, padding: '12px 13px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <span style={{ fontSize: '0.61rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
-                    Evidencia Fotográfica (Opcional)
-                  </span>
-                  {formData.photo_url && (
-                    <span style={{ fontSize: '0.62rem', fontWeight: 600, color: '#18181b' }}>Adjunta</span>
-                  )}
+              {/* Evidencia Fotográfica (solo si el administrador la activa) */}
+              {formConfig?.showPhotoSection === true && (
+                <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 4, padding: '12px 13px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <span style={{ fontSize: '0.61rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                      Evidencia Fotográfica (Opcional)
+                    </span>
+                    {formData.photo_url && (
+                      <span style={{ fontSize: '0.62rem', fontWeight: 600, color: '#18181b' }}>Adjunta</span>
+                    )}
+                  </div>
+                  <PhotoCaptureField
+                    value={formData.photo_url || ''}
+                    onChange={(img) => setField('photo_url', img)}
+                    disabled={saving}
+                    compact
+                  />
                 </div>
-                <PhotoCaptureField
-                  value={formData.photo_url || ''}
-                  onChange={(img) => setField('photo_url', img)}
-                  disabled={saving}
-                  compact
-                />
-              </div>
+              )}
 
-              {/* Incidencias rápidas */}
-              {(visibleStatusIds.has('ausente') || visibleStatusIds.has('no_aplica')) && (
+              {/* Incidencias rápidas (solo si el administrador las activa) */}
+              {formConfig?.showQuickIncidence === true && (visibleStatusIds.has('ausente') || visibleStatusIds.has('no_aplica')) && (
                 <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 2, padding: '11px 13px' }}>
                   <span style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em', display: 'block', marginBottom: 8, textAlign: 'center' }}>
                     Registro Rápido de Incidencia

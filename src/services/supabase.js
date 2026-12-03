@@ -59,9 +59,14 @@ export const normalizeFormConfig = (rawConfig) => {
     };
   }
 
-  const questions = Array.isArray(rawConfig.questions)
-    ? rawConfig.questions
-        .filter((q) => q && q.id && q.label)
+  const rawQuestions = Array.isArray(rawConfig.questions) ? rawConfig.questions : null;
+  const embeddedMeta = rawQuestions
+    ? rawQuestions.find((q) => q && q._meta === 'form_options')
+    : null;
+
+  const questions = rawQuestions
+    ? rawQuestions
+        .filter((q) => q && !q._meta && q.id && q.label)
         .map((q) => ({
           id: String(q.id),
           label: String(q.label),
@@ -73,6 +78,24 @@ export const normalizeFormConfig = (rawConfig) => {
           active: q.active !== false,
         }))
     : DEFAULT_FORM_CONFIG.questions;
+
+  const optsSrc =
+    (rawConfig.formOptions && typeof rawConfig.formOptions === 'object' ? rawConfig.formOptions : null) ||
+    embeddedMeta ||
+    {};
+
+  const showPointIdentity =
+    rawConfig.showPointIdentity !== undefined
+      ? Boolean(rawConfig.showPointIdentity)
+      : Boolean(optsSrc.showPointIdentity);
+  const showPhotoSection =
+    rawConfig.showPhotoSection !== undefined
+      ? Boolean(rawConfig.showPhotoSection)
+      : Boolean(optsSrc.showPhotoSection);
+  const showQuickIncidence =
+    rawConfig.showQuickIncidence !== undefined
+      ? Boolean(rawConfig.showQuickIncidence)
+      : Boolean(optsSrc.showQuickIncidence);
 
   let classifications;
   if (Array.isArray(rawConfig.classifications) && rawConfig.classifications.length > 0) {
@@ -105,6 +128,9 @@ export const normalizeFormConfig = (rawConfig) => {
         : DEFAULT_FORM_CONFIG.classificationTitle,
     showMapLegend: rawConfig.showMapLegend !== false,
     showLiveOperatorInLegend: rawConfig.showLiveOperatorInLegend !== false,
+    showPointIdentity,
+    showPhotoSection,
+    showQuickIncidence,
     updatedAt: rawConfig.updatedAt || null,
     classifications,
     statusLabels,
@@ -152,6 +178,7 @@ export const fetchFormConfigCloud = async () => {
           classificationTitle: row.titulo_clasificacion,
           showMapLegend: row.mostrar_leyenda_mapa,
           showLiveOperatorInLegend: row.mostrar_operador_leyenda,
+          formOptions: row.opciones_formulario && typeof row.opciones_formulario === 'object' ? row.opciones_formulario : undefined,
           classifications: Array.isArray(row.clasificaciones) ? row.clasificaciones : undefined,
           questions: Array.isArray(row.preguntas) ? row.preguntas : undefined,
           updatedAt: row.updated_at || row.created_at,
@@ -251,6 +278,17 @@ export const saveFormConfigCloud = async (rawConfig) => {
     localStorage.setItem(LOCAL_FORM_CONFIG_KEY, JSON.stringify(configToSave));
   } catch {}
 
+  const formOptionsObj = {
+    showPointIdentity: Boolean(configToSave.showPointIdentity),
+    showPhotoSection: Boolean(configToSave.showPhotoSection),
+    showQuickIncidence: Boolean(configToSave.showQuickIncidence),
+  };
+
+  const preguntasWithFallbackMeta = [
+    ...configToSave.questions,
+    { _meta: 'form_options', ...formOptionsObj },
+  ];
+
   const dedicatedPayload = {
     updated_at: configToSave.updatedAt,
     nombre_operativo: configToSave.projectName,
@@ -258,6 +296,7 @@ export const saveFormConfigCloud = async (rawConfig) => {
     titulo_clasificacion: configToSave.classificationTitle || 'Clasificación · ENSING',
     mostrar_leyenda_mapa: configToSave.showMapLegend !== false,
     mostrar_operador_leyenda: configToSave.showLiveOperatorInLegend !== false,
+    opciones_formulario: formOptionsObj,
     clasificaciones: configToSave.classifications.map((c) => ({
       id: c.id,
       label: c.label,
@@ -269,6 +308,12 @@ export const saveFormConfigCloud = async (rawConfig) => {
     preguntas: configToSave.questions,
     activo: true,
   };
+
+  const dedicatedPayloadCompat = {
+    ...dedicatedPayload,
+    preguntas: preguntasWithFallbackMeta,
+  };
+  delete dedicatedPayloadCompat.opciones_formulario;
 
   // 1. Intentar guardar en la tabla dedicada public.formularios_ensing
   try {
@@ -289,11 +334,18 @@ export const saveFormConfigCloud = async (rawConfig) => {
 
       if (Array.isArray(existingDed) && existingDed.length > 0 && existingDed[0].id) {
         savedFormId = existingDed[0].id;
-        const patchDed = await fetch(`${SUPABASE_URL}/rest/v1/formularios_ensing?id=eq.${savedFormId}`, {
+        let patchDed = await fetch(`${SUPABASE_URL}/rest/v1/formularios_ensing?id=eq.${savedFormId}`, {
           method: 'PATCH',
           headers,
           body: JSON.stringify(dedicatedPayload),
         });
+        if (!patchDed.ok) {
+          patchDed = await fetch(`${SUPABASE_URL}/rest/v1/formularios_ensing?id=eq.${savedFormId}`, {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify(dedicatedPayloadCompat),
+          });
+        }
         if (patchDed.ok) {
           await syncPreguntasRelationalTable(savedFormId, configToSave.questions);
           const finalCfg = { ...configToSave, id: savedFormId };
@@ -301,11 +353,18 @@ export const saveFormConfigCloud = async (rawConfig) => {
           return { success: true, config: finalCfg, storage: 'formularios_ensing' };
         }
       } else {
-        const postDed = await fetch(`${SUPABASE_URL}/rest/v1/formularios_ensing`, {
+        let postDed = await fetch(`${SUPABASE_URL}/rest/v1/formularios_ensing`, {
           method: 'POST',
           headers,
           body: JSON.stringify([dedicatedPayload]),
         });
+        if (!postDed.ok) {
+          postDed = await fetch(`${SUPABASE_URL}/rest/v1/formularios_ensing`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify([dedicatedPayloadCompat]),
+          });
+        }
         if (postDed.ok) {
           const inserted = await postDed.json().catch(() => []);
           savedFormId = Array.isArray(inserted) && inserted[0]?.id ? inserted[0].id : null;
