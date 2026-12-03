@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS public.preguntas_ensing (
     codigo TEXT NOT NULL,
     orden INTEGER NOT NULL DEFAULT 1,
     enunciado TEXT NOT NULL,
-    tipo TEXT NOT NULL DEFAULT 'text', -- 'single_choice' | 'multi_choice' | 'yes_no' | 'scale' | 'text' | 'textarea' | 'number' | 'date' | 'photo'
+    tipo TEXT NOT NULL DEFAULT 'text', -- 'single_choice' | 'multi_choice' | 'yes_no' | 'scale' | 'text' | 'textarea' | 'number' | 'date' | 'photo' | 'section'
     obligatoria BOOLEAN NOT NULL DEFAULT false,
     activa BOOLEAN NOT NULL DEFAULT true,
     placeholder TEXT DEFAULT '',

@@ -14,6 +14,7 @@ import {
   getStatusConfig,
   getClassificationsList,
   normalizeStatusKey,
+  getRealQuestions,
 } from '../constants';
 import {
   fetchCloudSurveys,
@@ -139,7 +140,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     [formConfig]
   );
   const activeQuestions = useMemo(
-    () => (formConfig?.questions || []).filter((q) => q.active !== false),
+    () => getRealQuestions(formConfig?.questions),
     [formConfig?.questions]
   );
 

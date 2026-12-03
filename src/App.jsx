@@ -15,6 +15,8 @@ import {
   getLocalDatetimeString,
   getStatusOptions,
   getStatusConfig,
+  getRealQuestions,
+  splitQuestionsIntoPages,
 } from './constants';
 import { StepDots, StarRating } from './components/UI';
 import { AuthScreen } from './components/AuthScreen';
@@ -62,6 +64,8 @@ const formatAnswerValue = (val) => {
 
 export default function App() {
   const [step, setStep] = useState(0);
+  const [formPageIdx, setFormPageIdx] = useState(0);
+  const questionsScrollRef = useRef(null);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [surveys, setSurveys] = useState([]);
   const [formConfig, setFormConfig] = useState(() => getCachedFormConfig());
@@ -91,7 +95,14 @@ export default function App() {
   const hasSentInitialFixRef = useRef(false);
 
   const t = ENSING_THEME;
-  const activeQuestions = (formConfig?.questions || []).filter((q) => q.active !== false);
+  const activeQuestions = getRealQuestions(formConfig?.questions);
+  const formPages = splitQuestionsIntoPages(formConfig?.questions);
+  const safePageIdx = Math.min(formPageIdx, Math.max(0, formPages.length - 1));
+  const currentPage = formPages[safePageIdx] || { pageIndex: 0, pageNumber: 1, title: '', description: '', questions: [], startIndex: 0 };
+  const hasMultiPages = formPages.length > 1;
+  const isLastFormPage = safePageIdx >= formPages.length - 1;
+  const totalFlowSteps = formPages.length + 1;
+  const currentFlowStep = step === 1 ? safePageIdx + 1 : step === 2 ? totalFlowSteps : 0;
   const statusOptions = getStatusOptions(formConfig);
   const statusConfig = getStatusConfig(formConfig);
   const visibleStatusIds = new Set(statusOptions.map((o) => o.id));
@@ -381,14 +392,36 @@ export default function App() {
     });
   };
 
-  const missingRequiredQuestions = activeQuestions.filter((q) => {
+  const missingRequiredOnPage = (currentPage.questions || []).filter((q) => {
     if (!q.required) return false;
     const val = formData.answers?.[q.id];
     if (Array.isArray(val)) return val.length === 0;
     return val === undefined || val === null || String(val).trim() === '';
   });
 
-  const canContinueStep1 = missingRequiredQuestions.length === 0;
+  const canContinuePage = missingRequiredOnPage.length === 0;
+
+  const handleNextFormStep = () => {
+    if (!canContinuePage) return;
+    if (!isLastFormPage) {
+      setFormPageIdx(safePageIdx + 1);
+      setTimeout(() => questionsScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' }), 30);
+    } else {
+      setStep(2);
+    }
+  };
+
+  const handlePrevFormStep = () => {
+    if (step === 2) {
+      setFormPageIdx(Math.max(0, formPages.length - 1));
+      setStep(1);
+    } else if (step === 1 && safePageIdx > 0) {
+      setFormPageIdx(safePageIdx - 1);
+      setTimeout(() => questionsScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' }), 30);
+    } else {
+      setStep(0);
+    }
+  };
 
   const buildQuestionLabelsMap = () => {
     const map = {};
@@ -482,11 +515,13 @@ export default function App() {
       ...createBlankCapture(),
       zona: detectedZone,
     });
+    setFormPageIdx(0);
     setStep(1);
   };
 
   const goHome = () => {
     setFormData(createBlankCapture());
+    setFormPageIdx(0);
     setStep(0);
   };
 
@@ -1031,18 +1066,43 @@ export default function App() {
           </motion.div>
         );
 
-      /* PASO 1 · FORMULARIO DINÁMICO */
+      /* PASO 1 · FORMULARIO DINÁMICO (CON SOPORTE MULTIPÁGINA) */
       case 1:
         return (
-          <motion.div key="s1" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={S.page}>
+          <motion.div key={`s1-p${safePageIdx}`} variants={pageVar} initial="hidden" animate="visible" exit="exit" style={S.page}>
             <div style={S.pageHeader}>
               <div style={S.stepIcon}>
                 <ClipboardList size={15} color="#18181b" />
               </div>
-              <div style={{ minWidth: 0 }}>
-                <h2 style={S.pageTitle}>Paso 1 · Captura de Datos</h2>
-                <p style={{ margin: 0, fontSize: '0.71rem', color: '#71717a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {formConfig?.projectName || 'Formulario activo ENSING'}
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <h2 style={{ ...S.pageTitle, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {hasMultiPages
+                      ? (currentPage.title || `Página ${safePageIdx + 1}`)
+                      : 'Paso 1 · Captura de Datos'}
+                  </h2>
+                  {hasMultiPages && (
+                    <span
+                      style={{
+                        fontSize: '0.62rem',
+                        fontWeight: 700,
+                        letterSpacing: '0.06em',
+                        color: '#18181b',
+                        background: '#ffffff',
+                        border: '1px solid #e4e4e7',
+                        borderRadius: 4,
+                        padding: '2px 7px',
+                        whiteSpace: 'nowrap',
+                        fontVariantNumeric: 'tabular-nums',
+                        flexShrink: 0,
+                      }}
+                    >
+                      PÁG. {safePageIdx + 1} / {formPages.length}
+                    </span>
+                  )}
+                </div>
+                <p style={{ margin: '1px 0 0', fontSize: '0.71rem', color: '#71717a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {(hasMultiPages && currentPage.description) || formConfig?.projectName || 'Formulario activo ENSING'}
                 </p>
               </div>
             </div>
@@ -1122,9 +1182,9 @@ export default function App() {
               );
             })()}
 
-            <div style={{ flex: 1, overflowY: 'auto', paddingRight: 4, display: 'flex', flexDirection: 'column', gap: 9 }} className="custom-scrollbar">
-              {/* Identificación del Punto (solo si el administrador la activa) */}
-              {formConfig?.showPointIdentity === true && (
+            <div ref={questionsScrollRef} style={{ flex: 1, overflowY: 'auto', paddingRight: 4, display: 'flex', flexDirection: 'column', gap: 9 }} className="custom-scrollbar">
+              {/* Identificación del Punto (solo en página 1 si el administrador la activa) */}
+              {safePageIdx === 0 && formConfig?.showPointIdentity === true && (
                 <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 4, padding: '12px 13px', display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.09em' }}>
                     Identificación del Punto y Fecha
@@ -1163,13 +1223,13 @@ export default function App() {
                 </div>
               )}
 
-              {/* Preguntas dinámicas */}
+              {/* Preguntas dinámicas de la página actual */}
               {activeQuestions.length === 0 ? (
                 <div
                   style={{
                     background: '#ffffff',
                     border: '1px dashed #d4d4d8',
-                    borderRadius: 2,
+                    borderRadius: 4,
                     padding: '22px 16px',
                     textAlign: 'center',
                     color: '#71717a',
@@ -1179,11 +1239,13 @@ export default function App() {
                   Aún no hay preguntas configuradas. El administrador puede agregarlas desde el módulo <strong>Preguntas</strong>.
                 </div>
               ) : (
-                activeQuestions.map((q, idx) => renderDynamicQuestion(q, idx))
+                (currentPage.questions || []).map((q, idx) =>
+                  renderDynamicQuestion(q, (currentPage.startIndex || 0) + idx)
+                )
               )}
 
-              {/* Evidencia Fotográfica (solo si el administrador la activa) */}
-              {formConfig?.showPhotoSection === true && (
+              {/* Evidencia Fotográfica (solo en última página si el administrador la activa) */}
+              {isLastFormPage && formConfig?.showPhotoSection === true && (
                 <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 4, padding: '12px 13px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                     <span style={{ fontSize: '0.61rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
@@ -1202,8 +1264,8 @@ export default function App() {
                 </div>
               )}
 
-              {/* Incidencias rápidas (solo si el administrador las activa) */}
-              {formConfig?.showQuickIncidence === true && (visibleStatusIds.has('ausente') || visibleStatusIds.has('no_aplica')) && (
+              {/* Incidencias rápidas (solo en página 1 si el administrador las activa) */}
+              {safePageIdx === 0 && formConfig?.showQuickIncidence === true && (visibleStatusIds.has('ausente') || visibleStatusIds.has('no_aplica')) && (
                 <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 2, padding: '11px 13px' }}>
                   <span style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em', display: 'block', marginBottom: 8, textAlign: 'center' }}>
                     Registro Rápido de Incidencia
@@ -1266,20 +1328,20 @@ export default function App() {
 
             <button
               type="button"
-              disabled={!canContinueStep1}
-              onClick={() => setStep(2)}
+              disabled={!canContinuePage}
+              onClick={handleNextFormStep}
               className="btn-primary-hover"
               style={{
                 width: '100%',
                 height: 44,
-                borderRadius: 2,
-                border: `1px solid ${canContinueStep1 ? '#09090b' : '#e4e4e7'}`,
-                background: canContinueStep1 ? '#09090b' : '#e4e4e7',
-                color: canContinueStep1 ? '#ffffff' : '#a1a1aa',
+                borderRadius: 4,
+                border: `1px solid ${canContinuePage ? '#18181b' : '#e4e4e7'}`,
+                background: canContinuePage ? '#18181b' : '#e4e4e7',
+                color: canContinuePage ? '#ffffff' : '#a1a1aa',
                 fontWeight: 600,
                 fontSize: '0.8rem',
-                letterSpacing: '0.05em',
-                cursor: canContinueStep1 ? 'pointer' : 'not-allowed',
+                letterSpacing: '0.04em',
+                cursor: canContinuePage ? 'pointer' : 'not-allowed',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -1287,18 +1349,22 @@ export default function App() {
                 marginTop: 10,
               }}
             >
-              <span>CONTINUAR A CLASIFICACIÓN</span>
+              <span>
+                {!isLastFormPage
+                  ? `SIGUIENTE PÁGINA (${safePageIdx + 2} / ${formPages.length})`
+                  : 'CONTINUAR A CLASIFICACIÓN'}
+              </span>
               <ChevronRight size={15} strokeWidth={2.4} />
             </button>
-            {!canContinueStep1 && (
+            {!canContinuePage && (
               <p style={{ margin: '5px 0 0', fontSize: '0.69rem', color: '#52525b', textAlign: 'center', fontWeight: 500 }}>
-                Complete {missingRequiredQuestions.length} {missingRequiredQuestions.length === 1 ? 'pregunta obligatoria' : 'preguntas obligatorias'} (*) para continuar.
+                Complete {missingRequiredOnPage.length} {missingRequiredOnPage.length === 1 ? 'pregunta obligatoria' : 'preguntas obligatorias'} (*) en esta página para continuar.
               </p>
             )}
           </motion.div>
         );
 
-      /* PASO 2 · CLASIFICACIÓN Y ENVÍO */
+      /* PASO FINAL · CLASIFICACIÓN Y ENVÍO */
       case 2:
         return (
           <motion.div key="s2" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={S.page}>
@@ -1307,7 +1373,7 @@ export default function App() {
                 <Tag size={15} color="#18181b" />
               </div>
               <div>
-                <h2 style={S.pageTitle}>Paso 2 · Clasificación y Envío</h2>
+                <h2 style={S.pageTitle}>Paso {totalFlowSteps} · Clasificación y Envío</h2>
                 <p style={{ margin: 0, fontSize: '0.71rem', color: '#71717a' }}>
                   Seleccione el estado del punto para el registro en mapa
                 </p>
@@ -1923,16 +1989,16 @@ export default function App() {
             >
               <div style={S.progressTrack}>
                 <motion.div
-                  animate={{ width: `${(step / TOTAL_STEPS) * 100}%` }}
+                  animate={{ width: `${(currentFlowStep / Math.max(1, totalFlowSteps)) * 100}%` }}
                   transition={{ duration: 0.35 }}
                   style={S.progressFill}
                 />
               </div>
               <div style={S.footerRow}>
-                <button type="button" onClick={() => setStep((s) => s - 1)} style={S.btnBack} className="btn-back-hover">
-                  <ArrowLeft size={13} strokeWidth={2.4} /> Atrás
+                <button type="button" onClick={handlePrevFormStep} style={S.btnBack} className="btn-back-hover">
+                  <ArrowLeft size={13} strokeWidth={2.4} /> {step === 1 && safePageIdx > 0 ? 'Página anterior' : 'Atrás'}
                 </button>
-                <StepDots current={step} total={TOTAL_STEPS} />
+                <StepDots current={currentFlowStep} total={totalFlowSteps} />
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 10, fontWeight: 700, letterSpacing: '0.1em', color: '#09090b' }}>
                   <img
                     src={BRAND.symbol}

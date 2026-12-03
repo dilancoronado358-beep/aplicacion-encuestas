@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   Plus, Trash2, ArrowUp, ArrowDown, Save, Copy, CheckCircle2,
   Sliders, Eye, EyeOff, RotateCcw, ListChecks, Type, AlignLeft,
-  Hash, Calendar, Star, ToggleLeft, CircleDot, X, FileText, ChevronDown, ChevronUp, Camera
+  Hash, Calendar, Star, ToggleLeft, CircleDot, X, FileText, ChevronDown, ChevronUp, Camera, SeparatorHorizontal
 } from 'lucide-react';
 import {
   QUESTION_TYPES,
@@ -10,6 +10,7 @@ import {
   DEFAULT_CLASSIFICATIONS,
   STATUS_COLOR_PRESETS,
   getClassificationsList,
+  splitQuestionsIntoPages,
 } from '../constants';
 import { notify, confirmAction } from './NotifyProvider';
 
@@ -23,11 +24,12 @@ const TYPE_ICONS = {
   number: Hash,
   date: Calendar,
   photo: Camera,
+  section: SeparatorHorizontal,
 };
 
-const createEmptyQuestion = (type = 'single_choice') => ({
-  id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-  label: '',
+const createEmptyQuestion = (type = 'single_choice', nextPageNum = 2) => ({
+  id: `${type === 'section' ? 'sec' : 'q'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+  label: type === 'section' ? `Sección ${nextPageNum}` : '',
   type,
   required: false,
   placeholder: '',
@@ -141,9 +143,10 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
     }));
   };
 
-  // --- Acciones de Preguntas ---
+  // --- Acciones de Preguntas y Separadores ---
   const handleAddQuestion = (type) => {
-    const newQ = createEmptyQuestion(type);
+    const nextPageNum = draft.questions.filter((q) => q.type === 'section').length + 2;
+    const newQ = createEmptyQuestion(type, nextPageNum);
     updateDraft((prev) => ({
       ...prev,
       questions: [...prev.questions, newQ],
@@ -329,8 +332,25 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
     notify.info('Plantilla restaurada', 'Pulse "Guardar y Publicar" para confirmar los cambios.', { category: 'FORMULARIO' });
   };
 
-  const activeCount = draft.questions.filter((q) => q.active !== false).length;
+  const activeCount = draft.questions.filter((q) => q.active !== false && q.type !== 'section').length;
+  const pagesCount = splitQuestionsIntoPages(draft.questions).length;
   const visibleClassCount = draft.classifications.filter((c) => c.visible !== false).length;
+
+  // Calcular numeración real de preguntas y páginas para la vista previa en el editor
+  const decoratedItems = (() => {
+    let qNum = 0;
+    let pageNum = 1;
+    let seenAnyQuestion = false;
+    return draft.questions.map((item) => {
+      if (item.type === 'section') {
+        if (seenAnyQuestion) pageNum += 1;
+        return { item, isSection: true, pageNum, qNum: null };
+      }
+      seenAnyQuestion = true;
+      qNum += 1;
+      return { item, isSection: false, pageNum, qNum };
+    });
+  })();
 
   return (
     <div style={{ flex: 1, overflowY: 'auto', background: '#f9fafb' }} className="custom-scrollbar admin-content-pad">
@@ -369,7 +389,9 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
                   border: '1px solid #e4e4e7',
                 }}
               >
-                {hasUnsavedChanges ? 'Borrador sin publicar' : `${activeCount} preguntas · ${visibleClassCount} estados`}
+                {hasUnsavedChanges
+                  ? 'Borrador sin publicar'
+                  : `${activeCount} preguntas · ${pagesCount} ${pagesCount === 1 ? 'página' : 'páginas'} · ${visibleClassCount} estados`}
               </span>
             </div>
             <p style={{ fontSize: '0.76rem', color: '#71717a', margin: '3px 0 0' }}>
@@ -798,7 +820,7 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
                 </p>
               </div>
             ) : (
-              draft.questions.map((q, idx) => {
+              decoratedItems.map(({ item: q, isSection, pageNum, qNum }, idx) => {
                 const isEditing = editingId === q.id;
                 const Icon = TYPE_ICONS[q.type] || Type;
                 const typeMeta = QUESTION_TYPES.find((t) => t.id === q.type) || QUESTION_TYPES[0];
@@ -808,18 +830,21 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
                   <div
                     key={q.id}
                     style={{
-                      background: '#ffffff',
-                      border: `1px solid ${isEditing ? '#a1a1aa' : '#eaecf0'}`,
+                      background: isSection ? '#fafafa' : '#ffffff',
+                      border: isSection
+                        ? `1px dashed ${isEditing ? '#18181b' : '#a1a1aa'}`
+                        : `1px solid ${isEditing ? '#a1a1aa' : '#eaecf0'}`,
                       borderRadius: 6,
                       overflow: 'hidden',
                       opacity: q.active === false ? 0.55 : 1,
+                      marginTop: isSection && idx > 0 ? 6 : 0,
                     }}
                   >
                     <div
                       className="question-header-row"
                       style={{
                         padding: '11px 14px',
-                        background: isEditing ? '#f9fafb' : '#ffffff',
+                        background: isSection ? '#fafafa' : isEditing ? '#f9fafb' : '#ffffff',
                         borderBottom: isEditing ? '1px solid #eaecf0' : 'none',
                         cursor: 'pointer',
                       }}
@@ -828,11 +853,11 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
                         <span
                           style={{
-                            width: 24,
+                            width: isSection ? 28 : 24,
                             height: 24,
                             borderRadius: 4,
-                            background: '#f9fafb',
-                            border: '1px solid #e4e4e7',
+                            background: isSection ? '#ffffff' : '#f9fafb',
+                            border: `1px solid ${isSection ? '#d4d4d8' : '#e4e4e7'}`,
                             color: '#18181b',
                             fontSize: '0.7rem',
                             fontWeight: 700,
@@ -843,17 +868,25 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
                             flexShrink: 0,
                           }}
                         >
-                          {idx + 1}
+                          {isSection ? <SeparatorHorizontal size={13} color="#18181b" /> : qNum}
                         </span>
                         <div style={{ minWidth: 0, flex: 1 }}>
+                          {isSection && (
+                            <div style={{ fontSize: '0.58rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 2 }}>
+                              Salto de Página · Inicia Página {pageNum}
+                            </div>
+                          )}
                           <div style={{ fontSize: '0.84rem', fontWeight: 600, color: '#09090b', lineHeight: 1.35, wordBreak: 'break-word' }}>
-                            {q.label || <span style={{ color: '#71717a', fontStyle: 'italic' }}>(Sin enunciado — clic para editar)</span>}
+                            {q.label || <span style={{ color: '#71717a', fontStyle: 'italic' }}>{isSection ? '(Sin título de página — clic para editar)' : '(Sin enunciado — clic para editar)'}</span>}
                           </div>
+                          {isSection && q.placeholder && (
+                            <div style={{ fontSize: '0.7rem', color: '#71717a', marginTop: 2 }}>{q.placeholder}</div>
+                          )}
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 2, flexWrap: 'wrap' }}>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.67rem', color: '#52525b', fontWeight: 600 }}>
                               <Icon size={11} /> {typeMeta.label}
                             </span>
-                            {q.required && (
+                            {!isSection && q.required && (
                               <span style={{ fontSize: '0.59rem', fontWeight: 700, letterSpacing: '0.06em', color: '#09090b', background: '#fafafa', border: '1px solid #d4d4d8', padding: '1px 5px', borderRadius: 2 }}>
                                 OBLIGATORIA
                               </span>
@@ -891,7 +924,55 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
                       </div>
                     </div>
 
-                    {isEditing && (
+                    {isEditing && isSection && (
+                      <div style={{ padding: '15px 16px 17px', background: '#ffffff', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                        <div>
+                          <label style={S.label}>Título de la Página / Sección *</label>
+                          <input
+                            type="text"
+                            autoFocus
+                            value={q.label}
+                            onChange={(e) => handleUpdateQuestion(q.id, { label: e.target.value })}
+                            placeholder="Ej. Sección 2 · Datos del Establecimiento"
+                            style={S.input}
+                          />
+                        </div>
+                        <div>
+                          <label style={S.label}>Descripción o instrucción de esta página (Opcional)</label>
+                          <input
+                            type="text"
+                            value={q.placeholder || ''}
+                            onChange={(e) => handleUpdateQuestion(q.id, { placeholder: e.target.value })}
+                            placeholder="Ej. Complete los siguientes datos antes de continuar..."
+                            style={S.input}
+                          />
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '0.69rem', color: '#71717a' }}>
+                            Use las flechas ↑ ↓ para mover este salto entre cualquier pregunta.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setEditingId(null)}
+                            className="btn-secondary-hover"
+                            style={{
+                              padding: '5px 14px',
+                              borderRadius: 4,
+                              border: '1px solid #d4d4d8',
+                              background: '#ffffff',
+                              color: '#09090b',
+                              fontSize: '0.73rem',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Cerrar edición
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isEditing && !isSection && (
                       <div style={{ padding: '15px 16px 17px', display: 'flex', flexDirection: 'column', gap: 12 }}>
                         <div>
                           <label style={S.label}>Enunciado de la Pregunta *</label>
@@ -1060,7 +1141,51 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
 
           {/* Paleta derecha (abajo en 2 columnas en celular) */}
           <div className="builder-palette-card" style={{ background: '#ffffff', border: '1px solid #eaecf0', borderRadius: 6, padding: '16px' }}>
-            <div style={{ fontSize: '0.62rem', fontWeight: 700, color: '#09090b', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 4 }}>
+            <div style={{ fontSize: '0.62rem', fontWeight: 700, color: '#09090b', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 6 }}>
+              Estructura / Páginas
+            </div>
+            <button
+              type="button"
+              onClick={() => handleAddQuestion('section')}
+              className="btn-secondary-hover"
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                padding: '9px 10px',
+                borderRadius: 4,
+                border: '1px dashed #a1a1aa',
+                background: '#fafafa',
+                color: '#18181b',
+                textAlign: 'left',
+                cursor: 'pointer',
+                marginBottom: 14,
+              }}
+            >
+              <div
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: 4,
+                  background: '#ffffff',
+                  border: '1px solid #d4d4d8',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <SeparatorHorizontal size={13} color="#18181b" />
+              </div>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: '0.76rem', fontWeight: 700 }}>Separador de Página</div>
+                <div style={{ fontSize: '0.65rem', color: '#71717a', lineHeight: 1.25 }}>Divide las preguntas en otra página</div>
+              </div>
+              <Plus size={12} color="#18181b" />
+            </button>
+
+            <div style={{ fontSize: '0.62rem', fontWeight: 700, color: '#09090b', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 4, paddingTop: 12, borderTop: '1px solid #f4f4f5' }}>
               Agregar Pregunta
             </div>
             <p style={{ fontSize: '0.72rem', color: '#71717a', margin: '0 0 12px', lineHeight: 1.45 }}>
@@ -1068,7 +1193,7 @@ export function FormBuilder({ formConfig, onSave, onPreviewField, defaultOpenCla
             </p>
 
             <div className="builder-palette-grid">
-              {QUESTION_TYPES.map((qt) => {
+              {QUESTION_TYPES.filter((qt) => qt.id !== 'section').map((qt) => {
                 const Icon = TYPE_ICONS[qt.id] || Type;
                 return (
                   <button

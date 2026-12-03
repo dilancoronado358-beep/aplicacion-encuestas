@@ -18,7 +18,71 @@ export const QUESTION_TYPES = [
   { id: 'number', label: 'Numérico', description: 'Cantidades, conteos o indicadores numéricos' },
   { id: 'date', label: 'Fecha', description: 'Selector de fecha calendario' },
   { id: 'photo', label: 'Fotografía / Evidencia', description: 'Tomar foto con cámara o subir imagen desde galería' },
+  { id: 'section', label: 'Separador de Página', description: 'Divide las preguntas en una nueva página o sección' },
 ];
+
+/**
+ * Devuelve únicamente las preguntas reales activas (excluyendo separadores de página).
+ */
+export const getRealQuestions = (questions = []) =>
+  (Array.isArray(questions) ? questions : []).filter(
+    (q) => q && q.active !== false && q.type !== 'section'
+  );
+
+/**
+ * Divide las preguntas activas en páginas según los elementos de tipo 'section'.
+ * Si no hay separadores, devuelve una única página con todas las preguntas activas.
+ */
+export const splitQuestionsIntoPages = (questions = []) => {
+  const activeItems = (Array.isArray(questions) ? questions : []).filter(
+    (q) => q && q.active !== false
+  );
+
+  const pages = [];
+  let current = { title: '', description: '', questions: [] };
+  let hasExplicitSection = false;
+
+  activeItems.forEach((item) => {
+    if (item.type === 'section') {
+      hasExplicitSection = true;
+      if (current.questions.length > 0 || current.title) {
+        pages.push(current);
+        current = {
+          title: (item.label || '').trim(),
+          description: (item.placeholder || '').trim(),
+          questions: [],
+        };
+      } else {
+        current.title = (item.label || '').trim();
+        current.description = (item.placeholder || '').trim();
+      }
+    } else {
+      current.questions.push(item);
+    }
+  });
+
+  if (current.questions.length > 0 || pages.length === 0) {
+    pages.push(current);
+  }
+
+  // Filtrar páginas vacías si existen otras páginas con preguntas reales
+  const nonEmpty = pages.filter((p) => p.questions.length > 0);
+  const finalPages = nonEmpty.length > 0 ? nonEmpty : pages;
+
+  let questionOffset = 0;
+  return finalPages.map((p, idx) => {
+    const startIndex = questionOffset;
+    questionOffset += p.questions.length;
+    return {
+      pageIndex: idx,
+      pageNumber: idx + 1,
+      title: p.title || (hasExplicitSection ? `Página ${idx + 1}` : ''),
+      description: p.description || '',
+      questions: p.questions,
+      startIndex,
+    };
+  });
+};
 
 export const STATUS_COLOR_PRESETS = [
   '#15803d',

@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { getClassificationsList, getStatusConfig, normalizeStatusKey } from '../constants';
+import { getClassificationsList, getStatusConfig, normalizeStatusKey, getRealQuestions } from '../constants';
 import { notify } from '../components/NotifyProvider';
 
 import { isPhotoValue } from './photoUtils';
@@ -47,7 +47,7 @@ export const exportSurveysToExcel = (surveys = [], statsCounts = {}, encuestador
     const statusConfig = getStatusConfig(formConfig);
     const visibleClassifications = getClassificationsList(formConfig, { includeHidden: false });
     const projectName = formConfig?.projectName || 'Toma de Datos en Tiempo Real · ENSING';
-    const activeQuestions = (formConfig?.questions || []).filter((q) => q.active !== false);
+    const activeQuestions = getRealQuestions(formConfig?.questions);
 
     // 1. HOJA: RESUMEN EJECUTIVO
     const pct = (val) => (total > 0 ? ((val / total) * 100).toFixed(1) : '0.0');
