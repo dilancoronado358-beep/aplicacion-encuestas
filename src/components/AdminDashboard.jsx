@@ -3,7 +3,8 @@ import {
   MapPin, Users, BarChart3, RefreshCw, LogOut, Filter,
   UserPlus, Eye, EyeOff, Clock, Navigation, Home, X, Search,
   Layers, Compass, Upload, FileSpreadsheet,
-  Trash2, Sliders, Crosshair, Map as MapIcon, Menu, Camera, Download
+  Trash2, Sliders, Crosshair, Map as MapIcon, Menu, Camera, Download,
+  PanelLeftClose, PanelLeftOpen
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import L from 'leaflet';
@@ -103,7 +104,25 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
   const [openClassificationsInBuilder, setOpenClassificationsInBuilder] = useState(false);
   const [purging, setPurging] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ensing_sidebar_open');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [previewPhoto, setPreviewPhoto] = useState(null);
+
+  const toggleDesktopSidebar = () => {
+    setDesktopSidebarOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('ensing_sidebar_open', String(next));
+      } catch {}
+      return next;
+    });
+  };
 
   useEffect(() => {
     const isNarrow = typeof window !== 'undefined' && window.innerWidth <= 640;
@@ -274,6 +293,16 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       window.removeEventListener('orientationchange', onResize);
     };
   }, []);
+
+  useEffect(() => {
+    if (!mapInstanceRef.current) return;
+    const t1 = setTimeout(() => mapInstanceRef.current?.invalidateSize(), 60);
+    const t2 = setTimeout(() => mapInstanceRef.current?.invalidateSize(), 260);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [desktopSidebarOpen]);
 
   useEffect(() => {
     if (mapInstanceRef.current) {
@@ -904,7 +933,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
             Centro de Control · Datos
           </div>
         </div>
-        {isMobileDrawer && (
+        {isMobileDrawer ? (
           <button
             type="button"
             onClick={() => setMobileNavOpen(false)}
@@ -912,17 +941,41 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
             style={{
               width: 28,
               height: 28,
-              borderRadius: 2,
-              border: '1px solid #d4d4d8',
+              borderRadius: 4,
+              border: '1px solid #e4e4e7',
               background: '#ffffff',
-              color: '#09090b',
+              color: '#52525b',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               cursor: 'pointer',
+              flexShrink: 0,
             }}
           >
             <X size={14} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={toggleDesktopSidebar}
+            title="Ocultar barra lateral"
+            aria-label="Ocultar barra lateral"
+            className="btn-secondary-hover"
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: 4,
+              border: '1px solid #e4e4e7',
+              background: '#ffffff',
+              color: '#52525b',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            <PanelLeftClose size={14} />
           </button>
         )}
       </div>
@@ -1132,21 +1185,25 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
 
   return (
     <div style={{ display: 'flex', height: '100dvh', background: '#f9fafb', color: '#18181b', overflow: 'hidden' }}>
-      {/* ── BARRA LATERAL EJECUTIVA BLANCA (ESCRITORIO) ── */}
+      {/* ── BARRA LATERAL EJECUTIVA BLANCA COLAPSABLE (ESCRITORIO) ── */}
       <aside
         className="desktop-sidebar"
         style={{
-          width: 244,
+          width: desktopSidebarOpen ? 244 : 0,
           flexShrink: 0,
           background: '#ffffff',
           color: '#09090b',
-          borderRight: '1px solid #e4e4e7',
+          borderRight: desktopSidebarOpen ? '1px solid #e4e4e7' : 'none',
           flexDirection: 'column',
           height: '100%',
           zIndex: 120,
+          overflow: 'hidden',
+          transition: 'width 0.2s cubic-bezier(0.22, 1, 0.36, 1)',
         }}
       >
-        {renderSidebarContent(false)}
+        <div style={{ width: 244, minWidth: 244, height: '100%', display: 'flex', flexDirection: 'column' }}>
+          {renderSidebarContent(false)}
+        </div>
       </aside>
 
       {/* ── MENÚ LATERAL DESLIZABLE (PANTALLAS ANGOSTAS) ── */}
@@ -1204,14 +1261,46 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
             <button
               type="button"
+              onClick={toggleDesktopSidebar}
+              className="desktop-sidebar-toggle btn-secondary-hover"
+              title={desktopSidebarOpen ? 'Ocultar barra lateral' : 'Mostrar barra lateral'}
+              aria-label={desktopSidebarOpen ? 'Ocultar barra lateral' : 'Mostrar barra lateral'}
+              style={{
+                width: 30,
+                height: 30,
+                borderRadius: 4,
+                border: '1px solid #e4e4e7',
+                background: '#ffffff',
+                color: '#18181b',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              {desktopSidebarOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+            </button>
+
+            {!desktopSidebarOpen && (
+              <img
+                src={BRAND.symbol}
+                onError={(e) => { e.currentTarget.src = BRAND.symbolFallback; }}
+                alt="ENSING"
+                className="desktop-sidebar-toggle"
+                style={{ width: 20, height: 20, objectFit: 'contain', flexShrink: 0 }}
+              />
+            )}
+
+            <button
+              type="button"
               onClick={() => setMobileNavOpen(true)}
               className="mobile-menu-btn btn-secondary-hover"
               aria-label="Abrir navegación"
               style={{
                 width: 32,
                 height: 32,
-                borderRadius: 2,
-                border: '1px solid #d4d4d8',
+                borderRadius: 4,
+                border: '1px solid #e4e4e7',
                 background: '#ffffff',
                 color: '#09090b',
                 alignItems: 'center',

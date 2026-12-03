@@ -201,6 +201,9 @@ table {
 .desktop-sidebar {
   display: flex;
 }
+.desktop-sidebar-toggle {
+  display: inline-flex;
+}
 .mobile-menu-btn {
   display: none;
 }
@@ -366,6 +369,9 @@ table {
 
 @media (max-width: 900px) {
   .desktop-sidebar {
+    display: none;
+  }
+  .desktop-sidebar-toggle {
     display: none;
   }
   .mobile-menu-btn {
