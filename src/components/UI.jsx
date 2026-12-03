@@ -1,30 +1,5 @@
 import React, { useState } from 'react';
-import { Star } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-
-export function Confetti() {
-  const colors = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
-  return (
-    <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', overflow: 'hidden', zIndex: 0 }}>
-      {Array.from({ length: 26 }, (_, i) => (
-        <motion.div
-          key={i}
-          initial={{ y: -20, opacity: 1, rotate: 0 }}
-          animate={{ y: 540, opacity: [1, 1, 0], rotate: Math.floor(Math.random() * 360) + 360 }}
-          transition={{ duration: 1.3 + Math.random() * 0.8, delay: i * 0.07, ease: 'easeIn' }}
-          style={{
-            position: 'absolute',
-            left: `${(i / 26) * 100}%`,
-            width: 6 + Math.floor(Math.random() * 5),
-            height: (7 + Math.floor(Math.random() * 5)) * 1.5,
-            background: colors[i % colors.length],
-            borderRadius: 2,
-          }}
-        />
-      ))}
-    </div>
-  );
-}
 
 export function StepDots({ current, total }) {
   return (
@@ -33,111 +8,110 @@ export function StepDots({ current, total }) {
         <motion.div
           key={i}
           animate={{
-            width: i + 1 === current ? 20 : 6,
-            background: i + 1 === current ? '#0c2340' : i + 1 < current ? '#64748b' : '#e2e8f0',
+            width: i + 1 === current ? 24 : 8,
+            background: i + 1 === current ? '#09090b' : i + 1 < current ? '#52525b' : '#d4d4d8',
           }}
-          transition={{ duration: 0.25 }}
-          style={{ height: 5, borderRadius: 3 }}
+          transition={{ duration: 0.2 }}
+          style={{ height: 3, borderRadius: 1 }}
         />
       ))}
     </div>
   );
 }
 
-export function StarRating({ value, onChange, theme: t }) {
+/**
+ * Escala numérica corporativa 1–5 (más seria y empresarial que estrellas decorativas)
+ */
+export function StarRating({ value, onChange }) {
   const [hov, setHov] = useState(0);
-  const labels = ['', 'Poco probable', 'Algo posible', 'Neutral', 'Bastante probable', '¡Seguro!'];
+  const labels = ['', '1 — Muy bajo', '2 — Bajo', '3 — Medio', '4 — Alto', '5 — Excelente'];
+  const activeVal = Number(hov || value || 0);
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
-      <div style={{ display: 'flex', gap: 5 }}>
-        {[1, 2, 3, 4, 5].map((n) => (
-          <motion.button
-            key={n}
-            whileTap={{ scale: 0.8 }}
-            onMouseEnter={() => setHov(n)}
-            onMouseLeave={() => setHov(0)}
-            onClick={() => onChange(n)}
-            style={{
-              background: 'none',
-              border: 'none',
-              cursor: 'pointer',
-              padding: 4,
-              color: n <= (hov || value) ? '#f59e0b' : t.border,
-              transition: 'color 0.14s',
-            }}
-          >
-            <Star size={33} fill={n <= (hov || value) ? '#f59e0b' : 'none'} strokeWidth={1.5} />
-          </motion.button>
-        ))}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 6 }}>
+        {[1, 2, 3, 4, 5].map((n) => {
+          const selected = Number(value) === n;
+          const highlighted = n <= activeVal;
+          return (
+            <button
+              key={n}
+              type="button"
+              onMouseEnter={() => setHov(n)}
+              onMouseLeave={() => setHov(0)}
+              onClick={() => onChange(n)}
+              style={{
+                height: 38,
+                background: selected ? '#09090b' : highlighted ? '#f4f4f5' : '#ffffff',
+                border: `1px solid ${selected ? '#09090b' : highlighted ? '#71717a' : '#d4d4d8'}`,
+                borderRadius: 2,
+                cursor: 'pointer',
+                color: selected ? '#ffffff' : '#09090b',
+                fontSize: '0.84rem',
+                fontWeight: 700,
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {n}
+            </button>
+          );
+        })}
       </div>
       <AnimatePresence mode="wait">
-        {hov || value ? (
-          <motion.p
-            key={hov || value}
-            initial={{ opacity: 0, y: 4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.18 }}
-            style={{ fontSize: '0.8rem', fontWeight: 600, color: '#f59e0b', margin: 0 }}
-          >
-            {labels[hov || value]}
-          </motion.p>
-        ) : (
-          <motion.p
-            key="e"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            style={{ fontSize: '0.76rem', color: t.textMuted, margin: 0 }}
-          >
-            Toca una estrella
-          </motion.p>
-        )}
+        <motion.p
+          key={activeVal || 'empty'}
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.14 }}
+          style={{ fontSize: '0.72rem', fontWeight: 600, color: activeVal ? '#09090b' : '#71717a', margin: 0 }}
+        >
+          {activeVal ? labels[activeVal] : 'Seleccione una puntuación del 1 al 5'}
+        </motion.p>
       </AnimatePresence>
     </div>
   );
 }
 
-export function Toggle({ on, onToggle, label, sub, icon: Icon, activeColor = '#10b981', theme: t }) {
+export function Toggle({ on, onToggle, label, sub, icon: Icon }) {
   return (
     <div
       style={{
         display: 'flex',
         alignItems: 'center',
-        gap: 14,
-        padding: '14px 16px',
-        background: t.bgSurface,
-        border: `1.5px solid ${t.border}`,
-        borderRadius: 8,
+        gap: 12,
+        padding: '12px 14px',
+        background: '#ffffff',
+        border: `1px solid ${on ? '#09090b' : '#e4e4e7'}`,
+        borderRadius: 2,
         cursor: 'pointer',
         marginBottom: 10,
       }}
       onClick={onToggle}
     >
-      <Icon size={20} color={on ? activeColor : t.textMuted} />
+      {Icon && <Icon size={16} color={on ? '#09090b' : '#71717a'} />}
       <div style={{ flex: 1 }}>
-        <p style={{ fontWeight: 600, fontSize: '0.87rem', color: t.text, margin: 0 }}>{label}</p>
-        {sub && <p style={{ fontSize: '0.72rem', color: t.textMuted, margin: 0 }}>{sub}</p>}
+        <p style={{ fontWeight: 600, fontSize: '0.82rem', color: '#09090b', margin: 0 }}>{label}</p>
+        {sub && <p style={{ fontSize: '0.71rem', color: '#71717a', margin: '2px 0 0' }}>{sub}</p>}
       </div>
       <div
         style={{
-          width: 44,
-          height: 26,
-          borderRadius: 99,
-          padding: 3,
-          background: on ? activeColor : t.border,
-          transition: 'background 0.2s',
+          width: 38,
+          height: 20,
+          borderRadius: 2,
+          padding: 2,
+          background: on ? '#09090b' : '#d4d4d8',
+          transition: 'background 0.18s',
           flexShrink: 0,
         }}
       >
         <motion.div
           animate={{ x: on ? 18 : 0 }}
-          transition={{ type: 'spring', stiffness: 420, damping: 26 }}
+          transition={{ duration: 0.16 }}
           style={{
-            width: 20,
-            height: 20,
-            borderRadius: '50%',
-            background: '#fff',
-            boxShadow: '0 1px 4px rgba(0,0,0,0.22)',
+            width: 16,
+            height: 16,
+            borderRadius: 1,
+            background: '#ffffff',
           }}
         />
       </div>
@@ -145,25 +119,25 @@ export function Toggle({ on, onToggle, label, sub, icon: Icon, activeColor = '#1
   );
 }
 
-export function HBar({ label, val, pct, color, total, hideCount, theme: t }) {
+export function HBar({ label, val, pct, color = '#09090b', total, hideCount }) {
   const pOf = total > 0 ? Math.round((val / total) * 100) : 0;
   return (
-    <div style={{ marginBottom: 11 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 5 }}>
-        <span style={{ fontSize: '0.77rem', fontWeight: 600, color: t.text }}>{label}</span>
-        <span style={{ fontSize: '0.77rem', fontWeight: 600, color }}>
+    <div style={{ marginBottom: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginBottom: 5 }}>
+        <span style={{ fontSize: '0.76rem', fontWeight: 600, color: '#09090b' }}>{label}</span>
+        <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#09090b', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
           {!hideCount && `${val} `}
-          <span style={{ color: hideCount ? color : t.textMuted, fontWeight: hideCount ? 700 : 500 }}>
+          <span style={{ color: '#71717a', fontWeight: 500 }}>
             {hideCount ? `${pOf}%` : `(${pOf}%)`}
           </span>
         </span>
       </div>
-      <div style={{ height: 8, background: t.border, borderRadius: 99, overflow: 'hidden' }}>
+      <div style={{ height: 4, background: '#f4f4f5', borderRadius: 1, overflow: 'hidden' }}>
         <motion.div
           initial={{ width: 0 }}
-          animate={{ width: `${pct}%` }}
-          transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
-          style={{ height: '100%', background: color, borderRadius: 99 }}
+          animate={{ width: `${Math.min(100, pct)}%` }}
+          transition={{ duration: 0.45 }}
+          style={{ height: '100%', background: color === '#ffffff' ? '#52525b' : color }}
         />
       </div>
     </div>

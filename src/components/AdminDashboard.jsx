@@ -1,41 +1,40 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  MapPin, Users, BarChart3, RefreshCw, LogOut, Filter, Download,
-  UserPlus, Shield, Eye, Calendar, Clock, Navigation, CheckCircle2,
-  AlertCircle, Home, X, ChevronRight, Search, Layers, Compass, Upload,
-  FileSpreadsheet, Award, TrendingUp, Trophy, CheckCircle, Info, Trash2
+  MapPin, Users, BarChart3, RefreshCw, LogOut, Filter,
+  UserPlus, Eye, EyeOff, Clock, Navigation, Home, X, Search,
+  Layers, Compass, Upload, FileSpreadsheet,
+  Trash2, Sliders, Crosshair, Map as MapIcon, Menu, Camera, Download
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import L from 'leaflet';
 
 import {
+  BRAND,
+  getStatusConfig,
+  getClassificationsList,
+  normalizeStatusKey,
+} from '../constants';
+import {
   fetchCloudSurveys,
   fetchEncuestadoresList,
   registerEncuestadorCloud,
-  calculateResultadoVoto,
   fetchLiveEncuestadoresLocations,
-  sendEncuestadorHeartbeat,
   deleteAllSurveysCloud,
-  deleteEncuestadorCloud
+  deleteEncuestadorCloud,
+  saveFormConfigCloud,
+  fetchFormConfigCloud,
 } from '../services/supabase';
+import { getStoredCustomGeoJSON } from '../services/geoUtils';
+import { getAccuracyQuality, calibrateGPSDetailed } from '../services/gpsEngine';
+import { isPhotoValue } from '../services/photoUtils';
 import { exportSurveysToExcel } from '../services/excelExport';
-import { CANDIDATOS, PARROQUIAS } from '../constants';
-import defaultManzanasGeoJSON from '../data/manzanas_san_gabriel.json';
+import { FormBuilder } from './FormBuilder';
+import { notify, confirmAction } from './NotifyProvider';
 
-// Coordenadas centrales de Montúfar / San Gabriel (Carchi, Ecuador)
-const MONTUFAR_CENTER = [0.5936, -77.8306];
+const DEFAULT_OPEN_CENTER = [-1.8312, -78.1834];
+const DEFAULT_OPEN_ZOOM = 6;
 
-// Mapeo exacto de colores institucional según especificación
-export const COLOR_CONFIG = {
-  voto_seguro:   { label: 'Voto Seguro',         color: '#10b981', border: '#059669', bgLight: '#ecfdf5', emoji: '', text: '#065f46' },
-  indeciso:      { label: 'Indeciso',            color: '#f59e0b', border: '#d97706', bgLight: '#fffbeb', emoji: '', text: '#92400e' },
-  no_vota:       { label: 'No Vota / Rechazo',   color: '#ef4444', border: '#dc2626', bgLight: '#fef2f2', emoji: '', text: '#991b1b' },
-  nadie_en_casa: { label: 'Nadie en Domicilio',  color: '#ffffff', border: '#1e293b', bgLight: '#ffffff', emoji: '', text: '#0c2340' },
-  no_trabajable: { label: 'Zona no Trabajable',  color: '#64748b', border: '#334155', bgLight: '#f1f5f9', emoji: '', text: '#1e293b' },
-};
-
-// Indicador de estado sobrio (reemplaza a los emojis, conserva la semaforización)
-const StatusDot = ({ conf, size = 9 }) => (
+const StatusDot = ({ conf, size = 8 }) => (
   <span
     aria-hidden="true"
     style={{
@@ -44,146 +43,167 @@ const StatusDot = ({ conf, size = 9 }) => (
       height: size,
       borderRadius: '50%',
       flexShrink: 0,
-      background: conf?.color || '#94a3b8',
-      border: `1.5px solid ${conf?.border || '#64748b'}`,
+      background: conf?.color || '#737373',
+      border: `1.5px solid ${conf?.border || '#404040'}`,
     }}
   />
 );
 
-// Normaliza textos guardados con emojis en versiones anteriores de la app
-const stripEmoji = (txt) =>
-  typeof txt === 'string'
-    ? txt.replace(/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\uFE0F\u200D\u20E3]+\s?/gu, '').trim()
-    : txt;
+const formatAnswerText = (val) => {
+  if (Array.isArray(val)) return val.join(', ');
+  if (val === null || val === undefined || val === '') return '';
+  if (isPhotoValue(val)) return 'Fotografía adjunta';
+  return String(val);
+};
 
-export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
-  const [activeTab, setActiveTab] = useState('map'); // 'map' | 'stats' | 'users'
+export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout, onSwitchToFieldView }) {
+  const [activeTab, setActiveTab] = useState('map'); // 'map' | 'builder' | 'stats' | 'users'
   const [surveys, setSurveys] = useState([]);
   const [encuestadores, setEncuestadores] = useState([]);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(new Date());
 
-  // Filtros del mapa
+  // Filtros mapa
   const [filterStatus, setFilterStatus] = useState('all');
   const [filterEncuestador, setFilterEncuestador] = useState('all');
   const [selectedPoint, setSelectedPoint] = useState(null);
 
-  // Filtros y búsqueda para la base de datos territorial completa de encuestas
+  // Filtros tabla
   const [tableSearch, setTableSearch] = useState('');
   const [tableFilterStatus, setTableFilterStatus] = useState('all');
   const [tableFilterEncuestador, setTableFilterEncuestador] = useState('all');
-  const [tableFilterApoyo, setTableFilterApoyo] = useState('all');
 
-  // Modal para crear nuevo administrador o encuestador
+  // Modal usuario
   const [showUserModal, setShowUserModal] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
-  const [newUserRole, setNewUserRole] = useState('admin');
+  const [newUserRole, setNewUserRole] = useState('encuestador');
   const [userModalStatus, setUserModalStatus] = useState(null);
 
-  // Referencias de Leaflet
+  // Referencias Leaflet
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const markersLayerRef = useRef(null);
   const encuestadoresLayerRef = useRef(null);
   const tileLayerRef = useRef(null);
   const geojsonLayerRef = useRef(null);
+  const accuracyCircleRef = useRef(null);
   const fileInputRef = useRef(null);
-
   const initialFittedRef = useRef(false);
 
   const [liveEncuestadores, setLiveEncuestadores] = useState([]);
   const [showEncuestadores, setShowEncuestadores] = useState(true);
-  const [selectedEncuestador, setSelectedEncuestador] = useState(null);
+  const [mapStyle, setMapStyle] = useState('satellite'); // 'satellite' | 'google' | 'osm'
+  const [customGeoJSON, setCustomGeoJSON] = useState(() => getStoredCustomGeoJSON());
+  const [showGeoJSON, setShowGeoJSON] = useState(true);
+  const [showLegendOverlay, setShowLegendOverlay] = useState(
+    () => formConfig?.showMapLegend !== false && (typeof window === 'undefined' || window.innerWidth > 640)
+  );
+  const [openClassificationsInBuilder, setOpenClassificationsInBuilder] = useState(false);
+  const [purging, setPurging] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [previewPhoto, setPreviewPhoto] = useState(null);
 
-  const [mapStyle, setMapStyle] = useState('satellite'); // Satélite de alta definición con casas visibles
-  const [showManzanas, setShowManzanas] = useState(true);
-  const [manzanasData, setManzanasData] = useState(() => {
-    try {
-      const cached = localStorage.getItem('manzanas_geojson_custom');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed?.features && parsed.features.length >= 292) {
-          return parsed;
-        }
-        localStorage.removeItem('manzanas_geojson_custom');
-      }
-      return defaultManzanasGeoJSON;
-    } catch (e) {
-      return defaultManzanasGeoJSON;
-    }
-  });
+  useEffect(() => {
+    const isNarrow = typeof window !== 'undefined' && window.innerWidth <= 640;
+    setShowLegendOverlay(formConfig?.showMapLegend !== false && !isNarrow);
+  }, [formConfig?.showMapLegend]);
 
-  // Carga exclusiva desde Supabase: todos los datos provienen 100% de la nube
-  const loadData = async () => {
-    setLoading(true);
-    // Limpiar residuos de encuestas en localStorage según especificación
-    localStorage.removeItem('pending_surveys');
-    localStorage.removeItem('survey_records');
-    localStorage.removeItem('encuestas_offline');
+  const statusConfig = useMemo(() => getStatusConfig(formConfig), [formConfig]);
+  const visibleClassifications = useMemo(
+    () => getClassificationsList(formConfig, { includeHidden: false }),
+    [formConfig]
+  );
+  const allClassifications = useMemo(
+    () => getClassificationsList(formConfig, { includeHidden: true }),
+    [formConfig]
+  );
+  const activeQuestions = useMemo(
+    () => (formConfig?.questions || []).filter((q) => q.active !== false),
+    [formConfig?.questions]
+  );
 
-    const [cloudSurveys, encList] = await Promise.all([
+  const loadData = async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
+    const [cloudSurveys, encList, cloudForm] = await Promise.all([
       fetchCloudSurveys(),
       fetchEncuestadoresList(),
+      fetchFormConfigCloud(),
     ]);
+
+    if (cloudForm && onFormConfigChange) {
+      onFormConfigChange(cloudForm);
+    }
 
     if (Array.isArray(cloudSurveys)) {
       const seen = new Set();
-      const uniqueSurveys = [];
-      cloudSurveys.forEach((s, idx) => {
-        const key = s.id ? String(s.id) : `${s.encuestador}_${s.ts || s.created_at}_${s.manzana}_${s.numero_medidor_casa || s.nombre}`;
+      const unique = [];
+      cloudSurveys.forEach((s) => {
+        const key = s.id ? String(s.id) : `${s.encuestador}_${s.ts}_${s.referencia}`;
         if (seen.has(key)) return;
         seen.add(key);
-
-        let lat = parseFloat(s.lat);
-        let lng = parseFloat(s.lng);
-        if (isNaN(lat) || isNaN(lng)) {
-          lat = MONTUFAR_CENTER[0] + (Math.sin(idx) * 0.0035);
-          lng = MONTUFAR_CENTER[1] + (Math.cos(idx) * 0.0035);
-        }
-        const resultado = s.votaria_robles || s.resultado_voto || calculateResultadoVoto(s);
-        const cleanList = (v) => (Array.isArray(v) ? v.map(stripEmoji) : v);
-        uniqueSurveys.push({
+        unique.push({
           ...s,
-          lat,
-          lng,
-          resultado_voto: resultado,
-          problema_prioritario: stripEmoji(s.problema_prioritario),
-          problemas_prioritarios: cleanList(s.problemas_prioritarios),
-          problemas: cleanList(s.problemas),
+          status: normalizeStatusKey(s.status || s.resultado_voto),
         });
       });
-      setSurveys(uniqueSurveys);
-    } else {
+      setSurveys(unique);
+    } else if (!silent) {
       setSurveys([]);
     }
 
-    if (encList) {
-      setEncuestadores(encList);
-    }
+    if (encList) setEncuestadores(encList);
     setLastUpdated(new Date());
-    setLoading(false);
+    if (!silent) setLoading(false);
   };
 
   useEffect(() => {
     loadData();
     document.body.classList.add('admin-view');
+    const bgSync = setInterval(() => loadData({ silent: true }), 10000);
     return () => {
+      clearInterval(bgSync);
       document.body.classList.remove('admin-view');
     };
   }, []);
 
-  // Función para alternar entre vista satelital (con casas) y calles
+  const handleSaveFormConfig = async (nextConfig) => {
+    const res = await saveFormConfigCloud(nextConfig);
+    if (res?.config && onFormConfigChange) {
+      onFormConfigChange(res.config);
+    }
+    return res;
+  };
+
+  const clearAccuracyCircle = () => {
+    if (accuracyCircleRef.current && mapInstanceRef.current) {
+      mapInstanceRef.current.removeLayer(accuracyCircleRef.current);
+      accuracyCircleRef.current = null;
+    }
+  };
+
+  const handleCloseDetail = () => {
+    setSelectedPoint(null);
+    clearAccuracyCircle();
+  };
+
+  // Capas 100% operativas sin API Key (Satélite Google HD, Mapa Google Corporativo y OpenStreetMap)
   const applyTileLayer = (map, style) => {
     if (!map) return;
     if (tileLayerRef.current) {
       map.removeLayer(tileLayerRef.current);
     }
-
     if (style === 'satellite') {
-      tileLayerRef.current = L.tileLayer('https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
-        attribution: '&copy; Google Maps &mdash; Vista Satelital de Viviendas',
+      tileLayerRef.current = L.tileLayer('https://{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
+        attribution: '&copy; Google Satélite HD',
+        maxZoom: 22,
+        maxNativeZoom: 20,
+        subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
+      }).addTo(map);
+    } else if (style === 'google') {
+      tileLayerRef.current = L.tileLayer('https://{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}', {
+        attribution: '&copy; Google Maps',
         maxZoom: 22,
         maxNativeZoom: 20,
         subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
@@ -196,43 +216,64 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
     }
   };
 
-  // Inicializar Leaflet Map (persistente, jamás se destruye al alternar pestañas)
+  // Inicializar Leaflet Map
   useEffect(() => {
     if (mapContainerRef.current && !mapInstanceRef.current) {
       const map = L.map(mapContainerRef.current, {
         zoomControl: false,
         maxZoom: 22,
-      }).setView(MONTUFAR_CENTER, 17);
+      }).setView(DEFAULT_OPEN_CENTER, DEFAULT_OPEN_ZOOM);
 
       applyTileLayer(map, mapStyle);
-
       L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-      const markersGroup = L.layerGroup().addTo(map);
-      const encuestadoresGroup = L.layerGroup().addTo(map);
       mapInstanceRef.current = map;
-      markersLayerRef.current = markersGroup;
-      encuestadoresLayerRef.current = encuestadoresGroup;
+      markersLayerRef.current = L.layerGroup().addTo(map);
+      encuestadoresLayerRef.current = L.layerGroup().addTo(map);
 
       map.on('click', () => {
         setSelectedPoint(null);
+        if (accuracyCircleRef.current) {
+          map.removeLayer(accuracyCircleRef.current);
+          accuracyCircleRef.current = null;
+        }
       });
+
+      if (navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            if (!initialFittedRef.current && mapInstanceRef.current) {
+              mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], 14);
+            }
+          },
+          () => {},
+          { enableHighAccuracy: false, timeout: 6000, maximumAge: 60000 }
+        );
+      }
     }
 
     if (activeTab === 'map' && mapInstanceRef.current) {
-      setTimeout(() => {
-        mapInstanceRef.current?.invalidateSize();
-      }, 50);
-      setTimeout(() => {
-        mapInstanceRef.current?.invalidateSize();
-      }, 250);
+      setTimeout(() => mapInstanceRef.current?.invalidateSize(), 60);
+      setTimeout(() => mapInstanceRef.current?.invalidateSize(), 260);
     }
   }, [activeTab]);
 
-  // Recargar datos y refrescar marcadores al cambiar de pestaña
   useEffect(() => {
-    loadData();
-  }, [activeTab]);
+    const onResize = () => {
+      if (mapInstanceRef.current) {
+        setTimeout(() => mapInstanceRef.current?.invalidateSize(), 80);
+      }
+      if (window.innerWidth > 900) {
+        setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
 
   useEffect(() => {
     if (mapInstanceRef.current) {
@@ -240,7 +281,7 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
     }
   }, [mapStyle]);
 
-  // Renderizar o actualizar polígonos de manzanas censales
+  // Capa GeoJSON opcional cargada por el usuario
   useEffect(() => {
     if (!mapInstanceRef.current) return;
 
@@ -249,137 +290,133 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
       geojsonLayerRef.current = null;
     }
 
-    if (showManzanas && manzanasData && manzanasData.features && manzanasData.features.length > 0) {
-      const geoLayer = L.geoJSON(manzanasData, {
+    if (showGeoJSON && customGeoJSON?.features?.length > 0) {
+      const geoLayer = L.geoJSON(customGeoJSON, {
         style: () => ({
-          color: '#dc2626',
-          weight: 2.2,
-          opacity: 0.95,
-          fillColor: '#ef4444',
+          color: '#0a0a0a',
+          weight: 2,
+          opacity: 0.9,
+          fillColor: '#171717',
           fillOpacity: 0.08,
         }),
         onEachFeature: (feature, layer) => {
           const p = feature.properties || {};
-          const manCode = p.man || p.name || 'Manzana';
-          const parroquia = p.par || 'SAN GABRIEL';
-          const cant = p.can || 'MONTÚFAR';
+          const zoneLabel = p.zona || p.sector || p.nombre || p.name || p.codigo || p.man || 'Zona GeoJSON';
 
-          layer.bindTooltip(`
-            <div style="font-family: inherit; font-size: 11px; padding: 2px 4px; line-height: 1.3;">
-              <strong style="color: #dc2626;">Manzana: ${manCode}</strong><br/>
-              <span style="color: #475569;">${parroquia} &bull; ${cant}</span>
-            </div>
-          `, { sticky: true });
+          layer.bindTooltip(
+            `<div style="font-size:11px;padding:2px 4px;"><strong style="color:#0a0a0a;">${zoneLabel}</strong></div>`,
+            { sticky: true }
+          );
 
           layer.on({
             mouseover: (e) => {
-              const l = e.target;
-              l.setStyle({
-                color: '#ca8a04',
-                weight: 3.5,
-                fillOpacity: 0.22,
-              });
-              l.bringToFront();
+              e.target.setStyle({ color: '#000000', weight: 3, fillOpacity: 0.18 });
+              e.target.bringToFront();
             },
-            mouseout: (e) => {
-              if (geoLayer) {
-                geoLayer.resetStyle(e.target);
-              }
-            },
+            mouseout: (e) => geoLayer.resetStyle(e.target),
             click: (e) => {
               const bounds = e.target.getBounds();
-              mapInstanceRef.current?.fitBounds(bounds, { padding: [40, 40], maxZoom: 19 });
-
-              L.popup()
-                .setLatLng(bounds.getCenter())
-                .setContent(`
-                  <div style="font-family: inherit; font-size: 13px; min-width: 210px; padding: 4px;">
-                    <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 6px;">
-                      <span style="font-size: 16px;"></span>
-                      <strong style="color: #dc2626; font-size: 14px;">Manzana: ${manCode}</strong>
-                    </div>
-                    <div style="font-size: 12px; color: #334155; margin-bottom: 3px;">
-                      <strong>Parroquia:</strong> ${parroquia}
-                    </div>
-                    <div style="font-size: 12px; color: #334155; margin-bottom: 3px;">
-                      <strong>Cantón:</strong> ${cant} (CARCHI)
-                    </div>
-                    <div style="font-size: 11px; color: #64748b; margin-top: 5px; padding-top: 4px; border-top: 1px dashed #cbd5e1;">
-                      Fuente: CPV (${p.anio || '2022'}) &bull; Perímetro: ${p.Shape_Leng ? parseFloat(p.Shape_Leng).toFixed(1) + 'm' : 'N/A'}
-                    </div>
-                  </div>
-                `)
-                .openOn(mapInstanceRef.current);
-            }
+              if (bounds.isValid()) {
+                mapInstanceRef.current?.fitBounds(bounds, { padding: [40, 40], maxZoom: 18 });
+              }
+            },
           });
-        }
+        },
       }).addTo(mapInstanceRef.current);
 
       geojsonLayerRef.current = geoLayer;
-
-      if (!initialFittedRef.current) {
-        try {
-          const bounds = geoLayer.getBounds();
-          if (bounds.isValid()) {
-            mapInstanceRef.current.fitBounds(bounds, { padding: [25, 25] });
-            initialFittedRef.current = true;
-          }
-        } catch (err) {
-          console.warn('Error ajustando límites del mapa:', err);
-        }
-      }
     }
-  }, [showManzanas, manzanasData, activeTab]);
-
-  const handleFitAllManzanas = () => {
-    if (geojsonLayerRef.current && mapInstanceRef.current) {
-      try {
-        const bounds = geojsonLayerRef.current.getBounds();
-        if (bounds.isValid()) {
-          mapInstanceRef.current.fitBounds(bounds, { padding: [25, 25] });
-          return;
-        }
-      } catch (e) {
-        console.warn(e);
-      }
-    }
-    mapInstanceRef.current?.setView([0.5925, -77.8220], 14);
-  };
+  }, [showGeoJSON, customGeoJSON, activeTab]);
 
   const handleGeoJSONUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = (ev) => {
       try {
-        const parsed = JSON.parse(event.target?.result);
+        const parsed = JSON.parse(ev.target?.result);
         if (parsed?.type === 'FeatureCollection' && Array.isArray(parsed?.features)) {
-          setManzanasData(parsed);
+          setCustomGeoJSON(parsed);
+          setShowGeoJSON(true);
           try {
-            localStorage.setItem('manzanas_geojson_custom', JSON.stringify(parsed));
-          } catch (storageErr) {
-            console.warn('GeoJSON muy grande para localStorage:', storageErr);
-          }
-          alert(`¡GeoJSON cargado exitosamente con ${parsed.features.length} manzanas censales!`);
+            localStorage.setItem('ensing_custom_geojson', JSON.stringify(parsed));
+          } catch {}
+          setTimeout(() => {
+            if (geojsonLayerRef.current && mapInstanceRef.current) {
+              const b = geojsonLayerRef.current.getBounds();
+              if (b.isValid()) mapInstanceRef.current.fitBounds(b, { padding: [30, 30] });
+            }
+          }, 120);
+          notify.success('Capa GeoJSON cargada', `Se incorporaron ${parsed.features.length} polígonos al mapa.`, { category: 'CARTOGRAFÍA' });
         } else {
-          alert('El archivo no parece ser un FeatureCollection GeoJSON válido.');
+          notify.error('Formato GeoJSON no válido', 'El archivo debe contener un objeto FeatureCollection con polígonos válidos.', { category: 'CARTOGRAFÍA' });
         }
       } catch (err) {
-        alert('Error al leer el archivo JSON: ' + err.message);
+        notify.error('Error de lectura GeoJSON', err.message || 'No fue posible leer el archivo seleccionado.', { category: 'CARTOGRAFÍA' });
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
-  // Renderizar Marcadores de Visitas con Colores de Semaforización
+  const handleRemoveGeoJSON = () => {
+    setCustomGeoJSON(null);
+    localStorage.removeItem('ensing_custom_geojson');
+    if (geojsonLayerRef.current && mapInstanceRef.current) {
+      mapInstanceRef.current.removeLayer(geojsonLayerRef.current);
+      geojsonLayerRef.current = null;
+    }
+  };
+
+  const handleLocateAdmin = async () => {
+    if (!mapInstanceRef.current) return;
+    const res = await calibrateGPSDetailed({ targetAccuracyMeters: 30, maxWaitMs: 5000, ignoreExisting: true });
+    if (res.coords) {
+      mapInstanceRef.current.flyTo([res.coords.lat, res.coords.lng], res.coords.accuracy <= 80 ? 17 : 15, {
+        animate: true,
+        duration: 0.8,
+      });
+      notify.info('Ubicación centrada', `Margen estimado: ±${Math.round(res.coords.accuracy)} m.`, { category: 'GEOLOCALIZACIÓN' });
+    } else {
+      notify.warning(
+        'Ubicación no disponible',
+        'El navegador no devolvió una ubicación activa. Verifique los permisos de geolocalización del equipo.',
+        { category: 'GEOLOCALIZACIÓN' }
+      );
+    }
+  };
+
+  const handleFitAllData = () => {
+    if (!mapInstanceRef.current) return;
+    const pts = [];
+    surveys.forEach((s) => {
+      if (s.hasCoords && s.lat != null && s.lng != null) pts.push([s.lat, s.lng]);
+    });
+    liveEncuestadores.forEach((e) => {
+      if (e.lat && e.lng) pts.push([e.lat, e.lng]);
+    });
+    if (pts.length > 0) {
+      mapInstanceRef.current.fitBounds(pts, { padding: [45, 45], maxZoom: 17 });
+      return;
+    }
+    if (geojsonLayerRef.current) {
+      const b = geojsonLayerRef.current.getBounds();
+      if (b.isValid()) {
+        mapInstanceRef.current.fitBounds(b, { padding: [35, 35] });
+        return;
+      }
+    }
+    handleLocateAdmin();
+  };
+
+  // Marcadores nítidos y profesionales (sin halos borrosos)
   useEffect(() => {
     if (!mapInstanceRef.current || !markersLayerRef.current) return;
-
     markersLayerRef.current.clearLayers();
 
     const filtered = surveys.filter((s) => {
-      const matchStatus = filterStatus === 'all' || s.resultado_voto === filterStatus;
+      const st = normalizeStatusKey(s.status || s.resultado_voto);
+      const matchStatus = filterStatus === 'all' || st === filterStatus;
       const matchEnc = filterEncuestador === 'all' || s.encuestador === filterEncuestador;
       return matchStatus && matchEnc;
     });
@@ -387,87 +424,94 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
     const bounds = [];
 
     filtered.forEach((s) => {
-      if (!s.lat || !s.lng) return;
+      if (!s.hasCoords || s.lat == null || s.lng == null) return;
       bounds.push([s.lat, s.lng]);
 
-      const conf = COLOR_CONFIG[s.resultado_voto] || COLOR_CONFIG.indeciso;
-      const isNadieEnCasa = s.resultado_voto === 'nadie_en_casa';
-      const isNoTrabajable = s.resultado_voto === 'no_trabajable';
-
-      const pinBg = isNadieEnCasa ? '#ffffff' : (isNoTrabajable ? '#64748b' : conf.color);
-      const pinBorder = isNadieEnCasa ? '#1e293b' : (isNoTrabajable ? '#334155' : conf.border);
-      const pinShadow = isNadieEnCasa ? '0 0 10px rgba(0,0,0,0.5), 0 3px 6px rgba(0,0,0,0.35)' : `0 0 10px ${pinBg}99, 0 3px 6px rgba(0,0,0,0.35)`;
-      const innerDot = isNadieEnCasa ? '#0c2340' : '#ffffff';
+      const stKey = normalizeStatusKey(s.status || s.resultado_voto);
+      const conf = statusConfig[stKey] || statusConfig.seguimiento;
+      const isWhite = stKey === 'ausente';
 
       const customIcon = L.divIcon({
         className: 'custom-map-pin',
         html: `
           <div style="
-            width: 22px;
-            height: 22px;
+            width: 14px;
+            height: 14px;
             border-radius: 50%;
-            background: ${pinBg};
-            border: 3px solid ${pinBorder};
-            box-shadow: ${pinShadow};
-            display: flex;
-            align-items: center;
-            justify-content: center;
+            background: ${conf.color};
+            border: 2px solid ${isWhite ? '#0a0a0a' : '#ffffff'};
+            box-shadow: 0 1px 4px rgba(0,0,0,0.45);
             cursor: pointer;
-            transition: transform 0.2s ease;
-          ">
-            <div style="width: 6px; height: 6px; border-radius: 50%; background: ${innerDot};"></div>
-          </div>
+          "></div>
         `,
-        iconSize: [22, 22],
-        iconAnchor: [11, 11],
-        popupAnchor: [0, -12],
+        iconSize: [14, 14],
+        iconAnchor: [7, 7],
+        popupAnchor: [0, -10],
       });
 
       const marker = L.marker([s.lat, s.lng], { icon: customIcon });
-
       marker.on('click', () => {
         setSelectedPoint(s);
-        mapInstanceRef.current?.flyTo([s.lat, s.lng], 19, { animate: true, duration: 0.8 });
+        if (accuracyCircleRef.current && mapInstanceRef.current) {
+          mapInstanceRef.current.removeLayer(accuracyCircleRef.current);
+          accuracyCircleRef.current = null;
+        }
+        if (s.gps_accuracy && s.gps_accuracy > 20 && s.gps_source !== 'manual_pin' && mapInstanceRef.current) {
+          accuracyCircleRef.current = L.circle([s.lat, s.lng], {
+            radius: Math.min(s.gps_accuracy, 1500),
+            color: '#0a0a0a',
+            weight: 1.2,
+            dashArray: '4 4',
+            fillColor: '#0a0a0a',
+            fillOpacity: 0.08,
+          }).addTo(mapInstanceRef.current);
+        }
+        mapInstanceRef.current?.flyTo([s.lat, s.lng], 18, { animate: true, duration: 0.7 });
       });
 
-      const dateStr = s.fecha || s.ts || s.created_at || '';
-      const formattedTime = dateStr
-        ? new Date(dateStr).toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })
-        : 'Hora no disp.';
-      const formattedDate = dateStr
-        ? new Date(dateStr).toLocaleDateString('es-EC', { day: '2-digit', month: 'short' })
+      const dateStr = s.ts || s.created_at || '';
+      const timeStr = dateStr ? new Date(dateStr).toLocaleString('es-EC', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+      const accInfo = s.gps_accuracy != null || s.gps_source === 'manual_pin'
+        ? getAccuracyQuality(s.gps_accuracy, s.gps_source)
+        : null;
+
+      const firstPhotoUrl =
+        (isPhotoValue(s.photo_url) ? s.photo_url : '') ||
+        Object.values(s.answers || {}).find((v) => isPhotoValue(v)) ||
+        '';
+
+      const answerPairs = Object.entries(s.answers || {})
+        .filter(([, v]) => !isPhotoValue(v) && formatAnswerText(v) !== '')
+        .slice(0, 2)
+        .map(([qId, val]) => {
+          const qDef = (formConfig?.questions || []).find((q) => q.id === qId);
+          const lbl = qDef?.label || s.question_labels?.[qId] || qId;
+          return `<div style="font-size:11.5px;color:#404040;margin-bottom:3px;"><strong style="color:#0a0a0a;">${lbl}:</strong> ${formatAnswerText(val)}</div>`;
+        })
+        .join('');
+
+      const photoThumbHtml = firstPhotoUrl
+        ? `<div style="margin:7px 0;"><img src="${firstPhotoUrl}" alt="Evidencia" style="width:100%;max-height:112px;object-fit:cover;border-radius:4px;border:1px solid #e4e4e7;display:block;" /></div>`
         : '';
 
-      const personTitle = s.tipo_visita === 'nadie_en_casa'
-        ? 'Nadie en Domicilio'
-        : s.tipo_visita === 'no_trabajable'
-        ? 'Zona no Trabajable'
-        : s.nombre || 'Ciudadano encuestado';
-
       marker.bindPopup(`
-        <div style="font-family: inherit; font-size: 13px; min-width: 225px; padding: 4px;">
-          <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 6px;">
-            <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${conf.color};border:2px solid ${conf.border};flex-shrink:0;"></span>
-            <strong style="color: #0c2340; font-size: 14px;">${personTitle}</strong>
+        <div style="font-family:inherit;font-size:12px;min-width:224px;padding:4px 2px;">
+          <div style="font-size:9.5px;font-weight:700;letter-spacing:0.09em;text-transform:uppercase;color:#71717a;margin-bottom:5px;">
+            ENSING · REGISTRO DE CAMPO
           </div>
-          <div style="color: #475569; font-size: 12px; margin-bottom: 3px;">
-            <strong>Encuestador:</strong> ${s.encuestador || 'No asignado'}
+          <div style="display:flex;align-items:center;gap:7px;margin-bottom:7px;padding-bottom:6px;border-bottom:1px solid #e4e4e7;">
+            <span style="width:8px;height:8px;border-radius:50%;background:${conf.color};border:1.5px solid ${conf.border};display:inline-block;flex-shrink:0;"></span>
+            <strong style="color:#09090b;font-size:13px;">${s.referencia || 'Punto Registrado'}</strong>
           </div>
-          <div style="color: #475569; font-size: 12px; margin-bottom: 3px;">
-            <strong>Manzana CPV:</strong> ${s.manzana || 'No registrada'}
-          </div>
-          <div style="color: #475569; font-size: 12px; margin-bottom: 3px;">
-            <strong>Medidor / Casa:</strong> ${s.numero_medidor_casa || s.numero_casa || 'S/N'}
-          </div>
-          ${s.descripcion_casa ? `<div style="color: #475569; font-size: 12px; margin-bottom: 3px;"><strong>Vivienda:</strong> ${s.descripcion_casa}</div>` : ''}
-          ${s.apoyo_robles ? `<div style="color: #475569; font-size: 12px; margin-bottom: 3px;"><strong>¿Apoyo Robles?:</strong> ${s.apoyo_robles === 'si' ? 'Sí' : s.apoyo_robles === 'no' ? 'No' : 'Tal vez'}</div>` : ''}
-          ${s.problema_prioritario ? `<div style="color: #475569; font-size: 12px; margin-bottom: 3px;"><strong>Prioridad Municipio:</strong> ${s.problema_prioritario}</div>` : ''}
-          ${s.podemos_regresar ? `<div style="color: #475569; font-size: 12px; margin-bottom: 3px;"><strong>¿Podemos regresar?:</strong> ${s.podemos_regresar === 'si' ? 'Sí' : s.podemos_regresar === 'no' ? 'No' : 'Quizás'}</div>` : ''}
-          <div style="color: #475569; font-size: 12px; margin-bottom: 3px;">
-            <strong>Hora:</strong> ${formattedTime} (${formattedDate})
-          </div>
-          <div style="color: ${conf.color}; font-weight: 600; font-size: 12px; margin-top: 6px; padding-top: 4px; border-top: 1px dashed #cbd5e1;">
-            Semaforización: ${conf.label}
+          ${photoThumbHtml}
+          <div style="font-size:11.5px;color:#3f3f46;margin-bottom:3px;"><strong style="color:#09090b;">Operador:</strong> ${s.encuestador || 'N/A'}</div>
+          ${s.zona ? `<div style="font-size:11.5px;color:#3f3f46;margin-bottom:3px;"><strong style="color:#09090b;">Zona:</strong> ${s.zona}</div>` : ''}
+          ${accInfo ? `<div style="font-size:11px;color:#3f3f46;font-weight:600;margin-bottom:3px;"><strong style="color:#09090b;">Precisión:</strong> ${accInfo.label}</div>` : ''}
+          ${answerPairs}
+          <div style="font-size:10.5px;color:#71717a;margin-top:5px;">${timeStr}</div>
+          <div style="color:#09090b;font-weight:700;font-size:11px;margin-top:6px;padding-top:6px;border-top:1px solid #e4e4e7;display:flex;align-items:center;gap:6px;text-transform:uppercase;letter-spacing:0.04em;">
+            <span style="width:7px;height:7px;border-radius:50%;background:${conf.color};border:1px solid ${conf.border};display:inline-block;"></span>
+            ${conf.label}
           </div>
         </div>
       `);
@@ -476,100 +520,95 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
     });
 
     if (bounds.length > 0 && mapInstanceRef.current && !initialFittedRef.current) {
-      mapInstanceRef.current.fitBounds(bounds, { padding: [40, 40], maxZoom: 18 });
+      mapInstanceRef.current.fitBounds(bounds, { padding: [45, 45], maxZoom: 17 });
+      initialFittedRef.current = true;
     }
-  }, [surveys, filterStatus, filterEncuestador]);
+  }, [surveys, filterStatus, filterEncuestador, statusConfig, formConfig]);
 
-  // Sondeo periódico de la posición en tiempo real de los encuestadores
+  // Sondeo de operadores en vivo cada 4 segundos
   useEffect(() => {
-    let isMounted = true;
-    const fetchPositions = async () => {
+    let mounted = true;
+    const poll = async () => {
       const locs = await fetchLiveEncuestadoresLocations();
-      if (isMounted && locs) {
-        setLiveEncuestadores(locs);
-      }
+      if (mounted && locs) setLiveEncuestadores(locs);
     };
-    fetchPositions();
-    const interval = setInterval(fetchPositions, 5000);
+    poll();
+    const timer = setInterval(poll, 4000);
     return () => {
-      isMounted = false;
-      clearInterval(interval);
+      mounted = false;
+      clearInterval(timer);
     };
   }, []);
 
-  // Renderizar Puntos Azules de Encuestadores en Tiempo Real
+  // Marcadores ejecutivos negro y blanco de operadores en vivo (incluye recién registrados y muestra precisión)
   useEffect(() => {
     if (!mapInstanceRef.current || !encuestadoresLayerRef.current) return;
-
     encuestadoresLayerRef.current.clearLayers();
     if (!showEncuestadores) return;
 
     liveEncuestadores.forEach((enc) => {
-      if (!enc.lat || !enc.lng || !enc.isOnline) return;
+      if (!enc.lat || !enc.lng) return;
 
-      const existsInTeam = encuestadores.length === 0 || encuestadores.some(
-        (u) => (u.email || '').toLowerCase().trim() === (enc.email || '').toLowerCase().trim()
-      );
-      if (!existsInTeam) return;
+      const dotStatusColor = enc.isOnline ? '#22c55e' : '#f59e0b';
+      const accQuality = getAccuracyQuality(enc.accuracy, enc.accuracy === 1 ? 'manual_pin' : 'gnss');
 
       const encIcon = L.divIcon({
         className: 'custom-enc-pin-wrapper',
         html: `
-          <div class="blue-dot-marker">
-            <div class="blue-dot-radar-ring"></div>
-            <div class="blue-dot-radar-ring second"></div>
-            <div class="blue-dot-tag">
-              <span style="display:inline-block; width:6px; height:6px; border-radius:50%; background:#10b981; box-shadow:0 0 6px #10b981;"></span>
+          <div class="operator-dot-marker">
+            ${enc.isOnline ? '<div class="operator-radar-ring"></div>' : ''}
+            <div class="operator-dot-tag">
+              <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotStatusColor};"></span>
               <span>${enc.nombre.split(' ')[0]}</span>
             </div>
-            <div class="blue-dot-core">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <div class="operator-dot-core">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path>
                 <circle cx="12" cy="7" r="4"></circle>
               </svg>
             </div>
           </div>
         `,
-        iconSize: [24, 24],
-        iconAnchor: [12, 12],
-        popupAnchor: [0, -20],
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+        popupAnchor: [0, -18],
       });
 
       const marker = L.marker([enc.lat, enc.lng], { icon: encIcon });
-
       marker.on('click', () => {
-        setSelectedEncuestador(enc);
-        mapInstanceRef.current?.flyTo([enc.lat, enc.lng], 19, { animate: true, duration: 0.8 });
+        if (accuracyCircleRef.current && mapInstanceRef.current) {
+          mapInstanceRef.current.removeLayer(accuracyCircleRef.current);
+          accuracyCircleRef.current = null;
+        }
+        if (enc.accuracy && enc.accuracy > 20 && mapInstanceRef.current) {
+          accuracyCircleRef.current = L.circle([enc.lat, enc.lng], {
+            radius: Math.min(enc.accuracy, 1500),
+            color: '#0a0a0a',
+            weight: 1.2,
+            dashArray: '4 4',
+            fillColor: '#0a0a0a',
+            fillOpacity: 0.08,
+          }).addTo(mapInstanceRef.current);
+        }
       });
 
-      const timeAgo = enc.updatedAt
-        ? Math.max(0, Math.floor((Date.now() - new Date(enc.updatedAt).getTime()) / 1000))
-        : 0;
-      const timeStr = timeAgo < 60 ? `Hace ${timeAgo} seg` : `Hace ${Math.floor(timeAgo / 60)} min`;
+      const timeStr = enc.minutesAgo === 0 ? 'Ahora mismo' : `Hace ${enc.minutesAgo} min`;
 
       marker.bindPopup(`
-        <div style="font-family: inherit; font-size: 13px; min-width: 220px; padding: 4px;">
-          <div style="display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; margin-bottom: 8px;">
-            <div style="display: flex; align-items: center; gap: 6px;">
-              <div style="width: 10px; height: 10px; border-radius: 50%; background: #2563eb; box-shadow: 0 0 8px #2563eb;"></div>
-              <strong style="color: #1d4ed8; font-size: 14px;">${enc.nombre}</strong>
-            </div>
-            <span style="background: rgba(16,185,129,0.15); color: #059669; font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 6px;">
-              EN VIVO
+        <div style="font-family:inherit;font-size:12px;min-width:228px;padding:4px 2px;">
+          <div style="font-size:9.5px;font-weight:700;letter-spacing:0.09em;text-transform:uppercase;color:#71717a;margin-bottom:5px;">
+            ENSING · OPERADOR EN CAMPO
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e4e4e7;padding-bottom:6px;margin-bottom:7px;gap:8px;">
+            <strong style="color:#09090b;font-size:13px;">${enc.nombre}</strong>
+            <span style="background:${enc.isOnline ? '#09090b' : '#71717a'};color:#ffffff;font-size:9.5px;font-weight:700;letter-spacing:0.06em;padding:2px 6px;border-radius:2px;">
+              ${enc.isOnline ? 'EN VIVO' : 'RECIENTE'}
             </span>
           </div>
-          <div style="font-size: 12px; color: #475569; margin-bottom: 4px;">
-            <strong>Email:</strong> ${enc.email}
-          </div>
-          <div style="font-size: 12px; color: #475569; margin-bottom: 4px;">
-            <strong>Última señal:</strong> ${timeStr}
-          </div>
-          <div style="font-size: 12px; color: #475569; margin-bottom: 6px;">
-            <strong>GPS:</strong> ${enc.lat.toFixed(5)}, ${enc.lng.toFixed(5)}
-          </div>
-          <div style="font-size: 11px; color: #64748b; background: #f1f5f9; padding: 5px 8px; border-radius: 6px;">
-            Monitoreo activo de encuestador en territorio
-          </div>
+          <div style="font-size:11.5px;color:#3f3f46;margin-bottom:3px;"><strong style="color:#09090b;">Correo:</strong> ${enc.email}</div>
+          <div style="font-size:11.5px;color:#3f3f46;margin-bottom:3px;"><strong style="color:#09090b;">Última señal:</strong> ${timeStr}</div>
+          <div style="font-size:11.5px;color:#3f3f46;margin-bottom:5px;"><strong style="color:#09090b;">Precisión:</strong> ${accQuality.label}</div>
+          <div style="font-size:10.5px;color:#71717a;font-family:monospace;padding-top:5px;border-top:1px solid #f4f4f5;">${enc.lat.toFixed(6)}, ${enc.lng.toFixed(6)}</div>
         </div>
       `);
 
@@ -577,24 +616,23 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
     });
   }, [liveEncuestadores, showEncuestadores]);
 
-  // Manejo de creación de administradores y encuestadores
   const handleCreateUser = async (e) => {
     e.preventDefault();
     if (!newUserName.trim() || !newUserEmail.trim() || !newUserPassword.trim()) {
-      setUserModalStatus({ ok: false, msg: 'Completa todos los campos.' });
+      setUserModalStatus({ ok: false, msg: 'Complete todos los campos obligatorios.' });
       return;
     }
-    setUserModalStatus({ ok: true, msg: 'Creando usuario en la base de datos…' });
+    setUserModalStatus({ ok: true, msg: 'Registrando usuario en la base de datos…' });
 
-    const success = await registerEncuestadorCloud({
+    const res = await registerEncuestadorCloud({
       name: newUserName.trim(),
       email: newUserEmail.trim(),
       password: newUserPassword.trim(),
       rol: newUserRole,
     });
 
-    if (success) {
-      setUserModalStatus({ ok: true, msg: `¡${newUserRole === 'admin' ? 'Administrador' : 'Encuestador'} registrado exitosamente!` });
+    if (res?.success) {
+      setUserModalStatus({ ok: true, msg: `${newUserRole === 'admin' ? 'Administrador' : 'Operador'} registrado correctamente.` });
       setTimeout(() => {
         setShowUserModal(false);
         setNewUserName('');
@@ -602,2017 +640,1882 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
         setNewUserPassword('');
         setUserModalStatus(null);
         loadData();
-      }, 1200);
+      }, 1000);
     } else {
-      setUserModalStatus({ ok: false, msg: 'No se pudo crear. Verifica si el correo ya existe.' });
+      setUserModalStatus({ ok: false, msg: res?.error || 'No se pudo registrar. Verifique si el correo ya existe.' });
     }
   };
 
-  // Manejo de eliminación de encuestadores y administradores
   const handleDeleteUser = async (u) => {
     if (u.email === user?.email) {
-      alert('No puedes eliminar tu propia cuenta en uso activo.');
+      notify.warning('Acción no permitida', 'No puede eliminar su propia cuenta administrativa en uso activo.', { category: 'CONTROL DE ACCESOS' });
       return;
     }
-    const confirmDel = window.confirm(
-      `¿Está seguro de eliminar al usuario "${u.nombre}" (${u.email})?\n\n` +
-      `• Se borrará de la base de datos de usuarios oficiales.\n` +
-      `• Su ubicación satelital se eliminará inmediatamente del mapa en tiempo real.\n` +
-      `• Esta acción es irreversible.`
-    );
-    if (!confirmDel) return;
+    const confirmed = await confirmAction({
+      category: 'CONTROL DE ACCESOS',
+      title: `¿Eliminar a "${u.nombre}"?`,
+      message: `Se revocará permanentemente el acceso de ${u.email} en el sistema corporativo ENSING.`,
+      details: [
+        'Se eliminará de la tabla oficial de usuarios.',
+        'Su marcador de ubicación se retirará del mapa en vivo.',
+        'Esta operación es irreversible.',
+      ],
+      confirmLabel: 'Eliminar usuario',
+      danger: true,
+    });
+    if (!confirmed) return;
 
     const ok = await deleteEncuestadorCloud(u.id, u.email);
     if (ok) {
-      alert(`Usuario "${u.nombre}" eliminado correctamente de la base de datos.`);
+      notify.success('Usuario eliminado', `"${u.nombre}" fue retirado de la base de datos.`, { category: 'CONTROL DE ACCESOS' });
       await loadData();
     } else {
-      alert('Ocurrió un inconveniente al eliminar el usuario.');
+      notify.error('Error al eliminar usuario', 'No se pudo completar la baja en Supabase. Intente nuevamente.', { category: 'CONTROL DE ACCESOS' });
     }
   };
 
-  // Contadores de visitas por estado de semaforización
-  const statsCounts = {
-    voto_seguro: surveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'voto_seguro').length,
-    indeciso: surveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'indeciso').length,
-    no_vota: surveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'no_vota').length,
-    nadie_en_casa: surveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'nadie_en_casa').length,
-    no_trabajable: surveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'no_trabajable').length,
-  };
+  const statsCounts = useMemo(() => {
+    const counts = {};
+    allClassifications.forEach((c) => { counts[c.id] = 0; });
+    surveys.forEach((s) => {
+      const key = normalizeStatusKey(s.status || s.resultado_voto);
+      counts[key] = (counts[key] || 0) + 1;
+    });
+    return counts;
+  }, [surveys, allClassifications]);
 
-  // Cálculo de "Cuál va ganando" en la semaforización
-  const semaforoCategories = [
-    { key: 'voto_seguro', label: 'Voto Seguro', count: statsCounts.voto_seguro, conf: COLOR_CONFIG.voto_seguro },
-    { key: 'indeciso', label: 'Indeciso', count: statsCounts.indeciso, conf: COLOR_CONFIG.indeciso },
-    { key: 'no_vota', label: 'No Vota / Rechazo', count: statsCounts.no_vota, conf: COLOR_CONFIG.no_vota },
-    { key: 'nadie_en_casa', label: 'Nadie en Casa', count: statsCounts.nadie_en_casa, conf: COLOR_CONFIG.nadie_en_casa },
-    { key: 'no_trabajable', label: 'No Trabajable', count: statsCounts.no_trabajable, conf: COLOR_CONFIG.no_trabajable },
-  ];
+  const semaforoCategories = useMemo(
+    () =>
+      visibleClassifications.map((c) => ({
+        key: c.id,
+        label: c.label,
+        count: statsCounts[c.id] || 0,
+        conf: c,
+      })),
+    [visibleClassifications, statsCounts]
+  );
 
   const totalSurveys = surveys.length;
   const sortedCategories = [...semaforoCategories].sort((a, b) => b.count - a.count);
   const winningCategory = totalSurveys > 0 ? sortedCategories[0] : null;
-  const winningPct = totalSurveys > 0 ? Math.round((winningCategory.count / totalSurveys) * 100) : 0;
+  const winningPct = totalSurveys > 0 && winningCategory ? Math.round((winningCategory.count / totalSurveys) * 100) : 0;
 
-  // Estadísticas de la nueva pregunta: ¿Contamos con su apoyo?
-  const apoyoCounts = {
-    si: surveys.filter((s) => s.apoyo_robles === 'si').length,
-    tal_vez: surveys.filter((s) => s.apoyo_robles === 'tal_vez').length,
-    no: surveys.filter((s) => s.apoyo_robles === 'no').length,
-  };
-  const totalApoyoRespuestas = apoyoCounts.si + apoyoCounts.tal_vez + apoyoCounts.no;
+  const dynamicQuestionAnalytics = useMemo(() => {
+    return activeQuestions
+      .filter((q) => ['single_choice', 'multi_choice', 'yes_no', 'scale'].includes(q.type))
+      .map((q) => {
+        if (q.type === 'scale') {
+          const vals = surveys
+            .map((s) => Number(s.answers?.[q.id]))
+            .filter((n) => !isNaN(n) && n >= 1 && n <= 5);
+          const avg = vals.length > 0 ? (vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(2) : '0.00';
+          const dist = [5, 4, 3, 2, 1].map((n) => {
+            const c = vals.filter((v) => v === n).length;
+            return { option: `${n} / 5`, count: c, pct: vals.length > 0 ? Math.round((c / vals.length) * 100) : 0 };
+          });
+          return { question: q, totalResponses: vals.length, average: avg, rows: dist };
+        }
 
-  // Estadísticas de la nueva pregunta: ¿Podemos regresar a seguirle contando la propuesta?
-  const regresarCounts = {
-    si: surveys.filter((s) => s.podemos_regresar === 'si').length,
-    quizas: surveys.filter((s) => s.podemos_regresar === 'quizas').length,
-    no: surveys.filter((s) => s.podemos_regresar === 'no').length,
-  };
-  const totalRegresarRespuestas = regresarCounts.si + regresarCounts.quizas + regresarCounts.no;
+        const counts = {};
+        if (q.type === 'yes_no') {
+          counts['Sí'] = 0;
+          counts['No'] = 0;
+        } else {
+          (q.options || []).forEach((o) => { counts[o] = 0; });
+        }
 
-  // Ranking de Problemas Prioritarios para la próxima administración municipal
-  const problemasPrioritariosStats = React.useMemo(() => {
-    const counts = {};
-    surveys.forEach((s) => {
-      const list = Array.isArray(s.problemas_prioritarios) && s.problemas_prioritarios.length
-        ? s.problemas_prioritarios
-        : String(s.problema_prioritario || '').split('|').map((x) => x.trim()).filter(Boolean);
-      list.forEach((p) => {
-        const key = p === 'Otro (especificar)' && s.problema_prioritario_otro
-          ? `Otro: ${s.problema_prioritario_otro}`
-          : p;
-        counts[key] = (counts[key] || 0) + 1;
+        let responded = 0;
+        surveys.forEach((s) => {
+          const ans = s.answers?.[q.id];
+          if (Array.isArray(ans) && ans.length > 0) {
+            responded++;
+            ans.forEach((item) => { counts[item] = (counts[item] || 0) + 1; });
+          } else if (ans !== undefined && ans !== null && String(ans).trim() !== '') {
+            responded++;
+            counts[String(ans)] = (counts[String(ans)] || 0) + 1;
+          }
+        });
+
+        const totalMentions = Object.values(counts).reduce((a, b) => a + b, 0);
+        const rows = Object.entries(counts)
+          .map(([option, count]) => ({
+            option,
+            count,
+            pct: totalMentions > 0 ? Math.round((count / totalMentions) * 100) : 0,
+          }))
+          .sort((a, b) => b.count - a.count);
+
+        return { question: q, totalResponses: responded, rows };
       });
-    });
-    const totalCounted = Object.values(counts).reduce((a, b) => a + b, 0);
-    return Object.entries(counts)
-      .map(([problema, count]) => ({
-        problema,
-        count,
-        pct: totalCounted > 0 ? Math.round((count / totalCounted) * 100) : 0,
-      }))
-      .sort((a, b) => b.count - a.count);
-  }, [surveys]);
+  }, [activeQuestions, surveys]);
 
-  // Estadísticas consolidadas por encuestador con cobertura de manzanas
-  const encuestadoresStats = React.useMemo(() => {
-    // 1. Partir de los encuestadores registrados en el sistema
+  const encuestadoresStats = useMemo(() => {
     const list = [...encuestadores];
-
-    // Registro de identificadores ya conocidos (email, nombre, name) normalizados
-    const knownKeys = new Set();
+    const known = new Set();
     list.forEach((u) => {
-      if (u.email) knownKeys.add(u.email.toLowerCase().trim());
-      if (u.nombre) knownKeys.add(u.nombre.toLowerCase().trim());
-      if (u.name) knownKeys.add(u.name.toLowerCase().trim());
+      if (u.email) known.add(u.email.toLowerCase().trim());
+      if (u.nombre) known.add(u.nombre.toLowerCase().trim());
     });
 
-    // 2. Si hay encuestas hechas por algún encuestador no registrado, agregarlo sin duplicar a los existentes
     surveys.forEach((s) => {
       const enc = (s.encuestador || '').trim();
-      const encLower = enc.toLowerCase();
-      if (encLower && !knownKeys.has(encLower)) {
-        knownKeys.add(encLower);
-        list.push({
-          id: enc,
-          nombre: enc,
-          email: s.encuestador_email || enc,
-          rol: 'encuestador',
-        });
+      if (enc && !known.has(enc.toLowerCase())) {
+        known.add(enc.toLowerCase());
+        list.push({ id: enc, nombre: enc, email: enc, rol: 'encuestador' });
       }
     });
 
-    // 3. Deduplicar estrictamente la lista consolidada por nombre normalizado
     const seenNames = new Set();
-    const uniqueList = [];
-    list.forEach((e) => {
-      const normName = (e.nombre || e.name || e.email || '').toLowerCase().trim();
-      if (!normName || seenNames.has(normName)) return;
-      seenNames.add(normName);
-      uniqueList.push(e);
-    });
+    return list
+      .filter((u) => {
+        const k = (u.nombre || u.email || '').toLowerCase().trim();
+        if (!k || seenNames.has(k)) return false;
+        seenNames.add(k);
+        return true;
+      })
+      .map((e) => {
+        const eName = (e.nombre || '').toLowerCase().trim();
+        const eEmail = (e.email || '').toLowerCase().trim();
+        const encSurveys = surveys.filter((s) => {
+          const sEnc = (s.encuestador || '').toLowerCase().trim();
+          return (eName && sEnc === eName) || (eEmail && sEnc === eEmail);
+        });
 
-    return uniqueList.map((e) => {
-      const eName = (e.nombre || e.name || '').toLowerCase().trim();
-      const eEmail = (e.email || '').toLowerCase().trim();
+        const total = encSurveys.length;
+        const perStatus = {};
+        allClassifications.forEach((c) => {
+          perStatus[c.id] = encSurveys.filter((s) => normalizeStatusKey(s.status || s.resultado_voto) === c.id).length;
+        });
+        const firstStatusId = visibleClassifications[0]?.id || 'positivo';
+        const efectividad = total > 0 ? Math.round(((perStatus[firstStatusId] || 0) / total) * 100) : 0;
+        const isOnline = liveEncuestadores.some(
+          (l) => (l.email && l.email.toLowerCase().trim() === eEmail) || (l.nombre && l.nombre.toLowerCase().trim() === eName)
+        );
 
-      const encSurveys = surveys.filter((s) => {
-        const sEnc = (s.encuestador || '').toLowerCase().trim();
-        return (eName && sEnc === eName) || (eEmail && sEnc === eEmail);
-      });
+        return { ...e, total, ...perStatus, efectividad, isOnline };
+      })
+      .sort((a, b) => b.total - a.total);
+  }, [encuestadores, surveys, liveEncuestadores, allClassifications, visibleClassifications]);
 
-      const total = encSurveys.length;
-      const voto_seguro = encSurveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'voto_seguro').length;
-      const indeciso = encSurveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'indeciso').length;
-      const no_vota = encSurveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'no_vota').length;
-      const nadie_en_casa = encSurveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'nadie_en_casa').length;
-      const no_trabajable = encSurveys.filter((s) => (s.votaria_robles || s.resultado_voto) === 'no_trabajable').length;
-      const efectividad = total > 0 ? Math.round((voto_seguro / total) * 100) : 0;
-
-      // Manzanas censales cubiertas por este encuestador
-      const manzanas = [...new Set(encSurveys.map((s) => s.manzana).filter((m) => m && m !== 'En territorio'))];
-
-      const isOnline = liveEncuestadores.some(
-        (l) => (l.email && l.email.toLowerCase().trim() === eEmail) || (l.nombre && l.nombre.toLowerCase().trim() === eName)
-      );
-
-      return {
-        ...e,
-        total,
-        voto_seguro,
-        indeciso,
-        no_vota,
-        nadie_en_casa,
-        no_trabajable,
-        efectividad,
-        manzanasCount: manzanas.length,
-        manzanasPreview: manzanas.slice(0, 3).join(', ') + (manzanas.length > 3 ? ` (+${manzanas.length - 3})` : ''),
-        isOnline
-      };
-    }).sort((a, b) => b.total - a.total);
-  }, [encuestadores, surveys, liveEncuestadores]);
-
-  // Filtro de búsqueda y atributos para la tabla territorial completa
-  const filteredTableSurveys = React.useMemo(() => {
+  const filteredTableSurveys = useMemo(() => {
     const q = tableSearch.toLowerCase().trim();
     return surveys.filter((s) => {
-      if (tableFilterStatus !== 'all' && (s.votaria_robles || s.resultado_voto) !== tableFilterStatus) return false;
+      const st = normalizeStatusKey(s.status || s.resultado_voto);
+      if (tableFilterStatus !== 'all' && st !== tableFilterStatus) return false;
       if (tableFilterEncuestador !== 'all' && (s.encuestador || '').toLowerCase() !== tableFilterEncuestador.toLowerCase()) return false;
-      if (tableFilterApoyo !== 'all' && s.apoyo_robles !== tableFilterApoyo) return false;
       if (!q) return true;
-      const nombre = (s.nombre || '').toLowerCase();
-      const enc = (s.encuestador || '').toLowerCase();
-      const man = (s.manzana || '').toLowerCase();
-      const medidor = (s.numero_medidor_casa || s.numero_casa || '').toLowerCase();
-      const desc = (s.descripcion_casa || '').toLowerCase();
-      const prob = (s.problema_prioritario || '').toLowerCase();
-      return nombre.includes(q) || enc.includes(q) || man.includes(q) || medidor.includes(q) || desc.includes(q) || prob.includes(q);
+      const hay = [
+        s.referencia,
+        s.encuestador,
+        s.zona,
+        s.observaciones,
+        ...Object.values(s.answers || {}).map(formatAnswerText),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
     });
-  }, [surveys, tableSearch, tableFilterStatus, tableFilterEncuestador, tableFilterApoyo]);
+  }, [surveys, tableSearch, tableFilterStatus, tableFilterEncuestador]);
 
-  const [purging, setPurging] = useState(false);
-
-  // Exportar Excel profesional y estructurado con tablas, analítica y diseño
   const handleExportExcel = () => {
-    try {
-      exportSurveysToExcel(surveys, statsCounts, encuestadoresStats);
-    } catch (err) {
-      console.error('Error exportando Excel:', err);
-      alert('Error al generar el archivo Excel: ' + (err.message || 'Error desconocido'));
+    const ok = exportSurveysToExcel(surveys, statsCounts, encuestadoresStats, formConfig);
+    if (ok) {
+      notify.success('Reporte Excel descargado', 'Se generó el archivo corporativo .xlsx con los registros y analíticas.', { category: 'EXPORTACIÓN' });
     }
   };
 
-  // Eliminar todas las encuestas y dejar el sistema en 0 para producción
   const handlePurgeAllData = async () => {
-    const confirmDelete = window.confirm(
-      'ADVERTENCIA: ¿Está seguro de eliminar TODOS los datos de las encuestas?\n\n' +
-      '• Se borrarán todas las visitas, datos geográficos y respuestas registradas en Supabase.\n' +
-      '• Los contadores, balances estadísticos y el mapa quedarán en 0.\n' +
-      '• Esta acción es irreversible.\n\n' +
-      '¿Desea continuar y purgar todo el sistema a 0?'
-    );
-    if (!confirmDelete) return;
+    const confirmed = await confirmAction({
+      category: 'ADMINISTRACIÓN DE BASE DE DATOS',
+      title: '¿Restablecer todos los registros capturados?',
+      message: 'Esta operación eliminará permanentemente los registros de campo almacenados en Supabase.',
+      details: [
+        'Sus preguntas y clasificaciones configuradas se conservarán intactas.',
+        'Todos los puntos del mapa y métricas volverán a cero.',
+        'Esta acción es irreversible.',
+      ],
+      confirmLabel: 'Restablecer a cero',
+      danger: true,
+    });
+    if (!confirmed) return;
 
     setPurging(true);
     try {
       await deleteAllSurveysCloud();
-      // Limpiar por completo cualquier rastro en LocalStorage
-      localStorage.removeItem('pending_surveys');
-      localStorage.removeItem('survey_records');
-      localStorage.removeItem('encuestas_offline');
       setSurveys([]);
       markersLayerRef.current?.clearLayers();
-      setSelectedPoint(null);
-      alert('Todos los datos han sido eliminados de Supabase. El sistema ha quedado en 0 y listo para operar.');
+      handleCloseDetail();
+      notify.success('Base restablecida', 'Todos los registros de campo fueron eliminados. Sus preguntas siguen activas.', { category: 'BASE DE DATOS' });
     } catch (err) {
-      console.error(err);
-      alert('Ocurrió un error al purgar los datos: ' + err.message);
+      notify.error('Error al restablecer datos', err.message || 'Ocurrió un inconveniente al limpiar la base.', { category: 'BASE DE DATOS' });
     } finally {
       setPurging(false);
       await loadData();
     }
   };
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100dvh', background: '#f8fafc', color: '#0c2340', overflow: 'hidden', fontFamily: 'inherit' }}>
-      {/* ── TOP BAR INSTITUCIONAL (FONDO BLANCO, FORMAL Y ELEGANTE) ── */}
-      <header
-        style={{
-          padding: '10px 16px',
-          background: '#ffffff',
-          borderBottom: '1px solid #e2e8f0',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexShrink: 0,
-          zIndex: 100,
-          boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-          flexWrap: 'wrap',
-          gap: 10,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <div
-            style={{
-              background: '#ffffff',
-              borderRadius: 6,
-              padding: '4px 10px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              boxShadow: '0 2px 8px rgba(0,0,0,0.06)',
-              border: '1px solid #e2e8f0',
-            }}
-          >
-            <img
-              src="/logo.png"
-              alt="BRIGADA RENOVACIÓN"
-              style={{
-                height: 30,
-                width: 'auto',
-                objectFit: 'contain',
-                display: 'block',
-              }}
-            />
-          </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <h1 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0, letterSpacing: '-0.02em', color: '#0c2340' }}>
-                BRIGADA RENOVACIÓN · MONTÚFAR
-              </h1>
-              <span
-                style={{
-                  background: '#f1f5f9',
-                  color: '#0c2340',
-                  border: '1px solid #cbd5e1',
-                  fontSize: '0.65rem',
-                  fontWeight: 600,
-                  padding: '2px 8px',
-                  borderRadius: 4,
-                  textTransform: 'uppercase',
-                  letterSpacing: '0.04em',
-                }}
-              >
-                SALA SITUACIONAL
-              </span>
-            </div>
-            <p style={{ fontSize: '0.72rem', color: '#64748b', margin: 0, fontWeight: 500 }}>
-              Sistema Oficial de Monitoreo Territorial y Control Electoral · Cantón Montúfar
-            </p>
-          </div>
-        </div>
+  const navItems = [
+    { id: 'map', label: 'Mapa en Tiempo Real', Icon: Compass, count: null },
+    { id: 'builder', label: 'Preguntas y Formulario', Icon: Sliders, count: activeQuestions.length },
+    { id: 'stats', label: 'Analítica y Datos', Icon: BarChart3, count: surveys.length },
+    { id: 'users', label: 'Equipo y Accesos', Icon: Users, count: encuestadores.length },
+  ];
 
-        {/* Acciones principales del Admin */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {/* BOTÓN DESCARGAR EXCEL ESTRUCTURADO */}
-          <button
-            onClick={handleExportExcel}
-            title="Descargar base estructurada oficial en formato Excel con hojas de datos y analíticas"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 7,
-              height: 36,
-              padding: '0 14px',
-              borderRadius: 4,
-              border: 'none',
-              background: '#0c2340',
-              color: '#ffffff',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              boxShadow: '0 1px 3px rgba(12,35,64,0.2)',
-              transition: 'background 0.15s ease',
-            }}
-          >
-            <FileSpreadsheet size={15} />
-            <span>Exportar Base Oficial (.xlsx)</span>
-          </button>
+  const tabHeadingMap = {
+    map: 'Cartografía en Tiempo Real',
+    builder: 'Preguntas y Formulario',
+    stats: 'Analítica y Base de Datos',
+    users: 'Equipo y Control de Accesos',
+  };
 
-          <button
-            onClick={loadData}
-            title="Refrescar datos en vivo desde la base central"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              height: 36,
-              padding: '0 12px',
-              borderRadius: 4,
-              border: '1px solid #cbd5e1',
-              background: '#ffffff',
-              color: '#334155',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <RefreshCw size={13} className={loading ? 'spin' : ''} />
-            <span className="hide-mobile">Actualizar</span>
-          </button>
-
-          <button
-            onClick={() => setShowUserModal(true)}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              height: 36,
-              padding: '0 12px',
-              borderRadius: 4,
-              border: '1px solid #cbd5e1',
-              background: '#f8fafc',
-              color: '#0c2340',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            <UserPlus size={14} color="#0c2340" />
-            <span className="hide-mobile">Acreditar Usuario</span>
-          </button>
-
-          <button
-            onClick={onSwitchToFieldView}
-            title="Ver la interfaz móvil del brigadista en territorio"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              height: 36,
-              padding: '0 10px',
-              borderRadius: 4,
-              border: '1px solid #cbd5e1',
-              background: '#ffffff',
-              color: '#475569',
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            <Eye size={13} />
-            <span className="hide-mobile">Ficha de Campo</span>
-          </button>
-
-          {/* BOTÓN RESTABLECER BASE (DISCRETO Y SEGURO) */}
-          <button
-            onClick={handlePurgeAllData}
-            disabled={purging}
-            title="Restablecer base de datos a 0 (Acción administrativa controlada)"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 5,
-              height: 36,
-              padding: '0 10px',
-              borderRadius: 4,
-              border: '1px solid #e2e8f0',
-              background: '#ffffff',
-              color: '#64748b',
-              fontSize: '0.72rem',
-              fontWeight: 500,
-              cursor: purging ? 'not-allowed' : 'pointer',
-            }}
-          >
-            <Trash2 size={12} color="#94a3b8" />
-            <span className="hide-mobile">{purging ? 'Restableciendo…' : 'Restablecer Base'}</span>
-          </button>
-
-          <button
-            onClick={onLogout}
-            title="Cerrar sesión segura"
-            style={{
-              width: 38,
-              height: 38,
-              borderRadius: 6,
-              border: '1px solid #cbd5e1',
-              background: '#ffffff',
-              color: '#475569',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <LogOut size={16} />
-          </button>
-        </div>
-      </header>
-
-      {/* ── BARRA RESUMEN DE SEMAFORIZACIÓN Y CONTROL DE INDICADORES ── */}
+  const renderSidebarContent = (isMobileDrawer = false) => (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%', background: '#ffffff', color: '#09090b' }}>
+      {/* Cabecera de marca integrada sobre blanco puro */}
       <div
         style={{
           background: '#ffffff',
-          padding: '8px 20px',
-          borderBottom: '1px solid #e2e8f0',
+          padding: '15px 18px',
+          borderBottom: '1px solid #eaecf0',
           display: 'flex',
           alignItems: 'center',
-          gap: 12,
-          overflowX: 'auto',
+          justifyContent: 'space-between',
+          gap: 10,
           flexShrink: 0,
         }}
-        className="custom-scrollbar"
       >
-        {/* TOTAL PUNTOS */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', paddingRight: 8, borderRight: '1px solid #e2e8f0' }}>
-          <span style={{ fontSize: '0.7rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-            Total Registros:
-          </span>
-          <strong style={{ color: '#0c2340', fontSize: '0.92rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
-            {surveys.length}
-          </strong>
-        </div>
-
-        {/* TENDENCIA PREDOMINANTE */}
-        {winningCategory && totalSurveys > 0 ? (
+        <div>
+          <img
+            src={BRAND.logo}
+            onError={(e) => { e.currentTarget.src = BRAND.logoFallback; }}
+            alt="ENSING"
+            style={{ height: 34, width: 'auto', objectFit: 'contain', display: 'block' }}
+          />
           <div
             style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              padding: '4px 10px',
-              borderRadius: 4,
-              background: '#f8fafc',
-              border: '1px solid #cbd5e1',
-              whiteSpace: 'nowrap',
+              marginTop: 5,
+              fontSize: '0.57rem',
+              fontWeight: 700,
+              letterSpacing: '0.14em',
+              textTransform: 'uppercase',
+              color: '#71717a',
             }}
           >
-            <TrendingUp size={14} color="#0c2340" />
-            <span style={{ fontSize: '0.7rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-              Tendencia Predominante:
-            </span>
-            <strong style={{ fontSize: '0.78rem', fontWeight: 700, color: '#0c2340' }}>
-              {winningCategory.label} ({winningPct}%)
-            </strong>
+            Centro de Control · Datos
           </div>
-        ) : null}
+        </div>
+        {isMobileDrawer && (
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            aria-label="Cerrar menú"
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: 2,
+              border: '1px solid #d4d4d8',
+              background: '#ffffff',
+              color: '#09090b',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+            }}
+          >
+            <X size={14} />
+          </button>
+        )}
+      </div>
 
-        <div style={{ width: 1, height: 20, background: '#e2e8f0' }} />
+      {/* Navegación principal */}
+      <nav style={{ flex: 1, overflowY: 'auto', padding: '16px 0' }} className="custom-scrollbar">
+        <div
+          style={{
+            padding: '0 18px 8px',
+            fontSize: '0.59rem',
+            fontWeight: 700,
+            letterSpacing: '0.12em',
+            textTransform: 'uppercase',
+            color: '#71717a',
+          }}
+        >
+          Módulos
+        </div>
 
-        {/* CHIPS DE FILTRO DE SEMAFORIZACIÓN (ESTILO EJECUTIVO) */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {[
-            { key: 'voto_seguro', label: 'Voto Seguro', count: statsCounts.voto_seguro, conf: COLOR_CONFIG.voto_seguro },
-            { key: 'indeciso', label: 'Indeciso', count: statsCounts.indeciso, conf: COLOR_CONFIG.indeciso },
-            { key: 'no_vota', label: 'Sin Afinidad', count: statsCounts.no_vota, conf: COLOR_CONFIG.no_vota },
-            { key: 'nadie_en_casa', label: 'Sin Respuesta', count: statsCounts.nadie_en_casa, conf: COLOR_CONFIG.nadie_en_casa },
-            { key: 'no_trabajable', label: 'No Trabajable', count: statsCounts.no_trabajable, conf: COLOR_CONFIG.no_trabajable },
-          ].map((item) => {
-            const isSelected = filterStatus === item.key;
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+          {navItems.map(({ id, label, Icon, count }) => {
+            const active = activeTab === id;
             return (
               <button
-                key={item.key}
-                onClick={() => setFilterStatus(isSelected ? 'all' : item.key)}
+                key={id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(id);
+                  setMobileNavOpen(false);
+                }}
+                className={active ? '' : 'sidebar-nav-btn'}
                 style={{
+                  width: '100%',
                   display: 'flex',
                   alignItems: 'center',
-                  gap: 6,
-                  padding: '4px 9px',
-                  borderRadius: 4,
-                  background: isSelected ? '#0c2340' : '#ffffff',
-                  border: `1px solid ${isSelected ? '#0c2340' : '#cbd5e1'}`,
-                  color: isSelected ? '#ffffff' : '#334155',
-                  fontSize: '0.74rem',
-                  fontWeight: 600,
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '9px 16px 9px 16px',
+                  border: 'none',
+                  borderLeft: active ? '2px solid #09090b' : '2px solid transparent',
+                  background: active ? '#f4f4f5' : 'transparent',
+                  color: active ? '#09090b' : '#52525b',
+                  fontSize: '0.79rem',
+                  fontWeight: active ? 600 : 500,
                   cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  fontVariantNumeric: 'tabular-nums',
-                  transition: 'all 0.15s ease',
+                  textAlign: 'left',
                 }}
               >
-                <span
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: '50%',
-                    background: item.conf.color,
-                    border: `1px solid ${item.conf.border}`,
-                    flexShrink: 0,
-                  }}
-                />
-                <span>{item.label}:</span>
-                <strong style={{ fontWeight: 700 }}>{item.count}</strong>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  <Icon size={14} color={active ? '#09090b' : '#71717a'} style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+                </span>
+                {count !== null && (
+                  <span
+                    style={{
+                      fontSize: '0.67rem',
+                      fontWeight: active ? 700 : 600,
+                      color: active ? '#09090b' : '#71717a',
+                      background: active ? '#ffffff' : 'transparent',
+                      border: active ? '1px solid #d4d4d8' : '1px solid transparent',
+                      borderRadius: 2,
+                      padding: '1px 6px',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {count}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
 
-        {filterStatus !== 'all' && (
-          <button
-            onClick={() => setFilterStatus('all')}
-            style={{
-              background: 'none',
-              border: 'none',
-              color: '#0c2340',
-              fontSize: '0.72rem',
-              fontWeight: 600,
-              textDecoration: 'underline',
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            Restablecer Filtro
-          </button>
-        )}
-      </div>
-
-      {/* ── SELECTOR DE PESTAÑAS (FORMAL Y CLARO) ── */}
-      <div style={{ display: 'flex', background: '#f8fafc', padding: '6px 20px', borderBottom: '1px solid #e2e8f0', gap: 6 }}>
-        <button
-          onClick={() => setActiveTab('map')}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            padding: '7px 14px',
-            borderRadius: 4,
-            border: activeTab === 'map' ? '1px solid #cbd5e1' : '1px solid transparent',
-            cursor: 'pointer',
-            fontWeight: 600,
-            fontSize: '0.8rem',
-            background: activeTab === 'map' ? '#ffffff' : 'transparent',
-            color: activeTab === 'map' ? '#0c2340' : '#64748b',
-            boxShadow: activeTab === 'map' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none',
-          }}
-        >
-          <Compass size={15} color={activeTab === 'map' ? '#0c2340' : '#94a3b8'} />
-          <span>Cartografía y Despliegue en Vivo</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('stats')}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            padding: '7px 14px',
-            borderRadius: 4,
-            border: activeTab === 'stats' ? '1px solid #cbd5e1' : '1px solid transparent',
-            cursor: 'pointer',
-            fontWeight: 600,
-            fontSize: '0.8rem',
-            background: activeTab === 'stats' ? '#ffffff' : 'transparent',
-            color: activeTab === 'stats' ? '#0c2340' : '#64748b',
-            boxShadow: activeTab === 'stats' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none',
-          }}
-        >
-          <BarChart3 size={15} color={activeTab === 'stats' ? '#0c2340' : '#94a3b8'} />
-          <span>Balance Electoral y Base de Datos</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('users')}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            padding: '7px 14px',
-            borderRadius: 4,
-            border: activeTab === 'users' ? '1px solid #cbd5e1' : '1px solid transparent',
-            cursor: 'pointer',
-            fontWeight: 600,
-            fontSize: '0.8rem',
-            background: activeTab === 'users' ? '#ffffff' : 'transparent',
-            color: activeTab === 'users' ? '#0c2340' : '#64748b',
-            boxShadow: activeTab === 'users' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none',
-          }}
-        >
-          <Users size={15} color={activeTab === 'users' ? '#0c2340' : '#94a3b8'} />
-          <span>Personal Operativo y Accesos ({encuestadores.length})</span>
-        </button>
-      </div>
-
-      {/* ── CUERPO PRINCIPAL DEL TAB ── */}
-      <div style={{ flex: 1, position: 'relative', overflow: 'hidden', display: 'flex' }}>
-        {/* PESTAÑA 1: MAPA EN TIEMPO REAL (PERMANECE MONTADO EN EL DOM PARA EVITAR QUE DESAPAREZCA) */}
         <div
           style={{
-            display: activeTab === 'map' ? 'flex' : 'none',
-            flex: 1,
-            position: 'relative',
-            width: '100%',
-            height: '100%',
+            margin: '16px 18px 8px',
+            paddingTop: 15,
+            borderTop: '1px solid #e4e4e7',
+            fontSize: '0.59rem',
+            fontWeight: 700,
+            letterSpacing: '0.12em',
+            textTransform: 'uppercase',
+            color: '#71717a',
           }}
         >
-            {/* Contenedor del mapa Leaflet */}
-            <div ref={mapContainerRef} style={{ width: '100%', height: '100%', zIndex: 1 }} />
+          Operaciones
+        </div>
 
-            {/* Selector de encuestador flotante sobre el mapa (Fondo blanco institucional) */}
-            <div
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+          <button
+            type="button"
+            onClick={() => {
+              handleExportExcel();
+              setMobileNavOpen(false);
+            }}
+            className="sidebar-nav-btn"
+            style={S.sidebarActionBtn}
+          >
+            <FileSpreadsheet size={14} color="#52525b" />
+            <span>Exportar Excel (.xlsx)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowUserModal(true);
+              setMobileNavOpen(false);
+            }}
+            className="sidebar-nav-btn"
+            style={S.sidebarActionBtn}
+          >
+            <UserPlus size={14} color="#52525b" />
+            <span>Nuevo Usuario</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMobileNavOpen(false);
+              onSwitchToFieldView();
+            }}
+            className="sidebar-nav-btn"
+            style={S.sidebarActionBtn}
+          >
+            <Eye size={14} color="#52525b" />
+            <span>Vista Operador</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMobileNavOpen(false);
+              handlePurgeAllData();
+            }}
+            disabled={purging}
+            className="sidebar-nav-btn"
+            style={{ ...S.sidebarActionBtn, color: '#71717a' }}
+          >
+            <Trash2 size={14} color="#71717a" />
+            <span>{purging ? 'Restableciendo…' : 'Restablecer Registros'}</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Pie de sesión ejecutivo sobre gris perla sutil */}
+      <div style={{ borderTop: '1px solid #e4e4e7', padding: '14px 18px', flexShrink: 0, background: '#fafafa' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            marginBottom: 9,
+            fontSize: '0.61rem',
+            fontWeight: 700,
+            letterSpacing: '0.09em',
+            textTransform: 'uppercase',
+            color: '#52525b',
+          }}
+        >
+          <span
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: '50%',
+              background: liveEncuestadores.length > 0 ? '#16a34a' : '#a1a1aa',
+              flexShrink: 0,
+            }}
+          />
+          <span>En campo: {liveEncuestadores.length}</span>
+        </div>
+
+        <div style={{ marginBottom: 11 }}>
+          <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#09090b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {user?.name || 'Administrador'}
+          </div>
+          <div style={{ fontSize: '0.68rem', color: '#71717a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {user?.email || 'admin@ensing.com'}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onLogout}
+          className="btn-secondary-hover"
+          style={{
+            width: '100%',
+            height: 32,
+            borderRadius: 2,
+            border: '1px solid #d4d4d8',
+            background: '#ffffff',
+            color: '#09090b',
+            fontSize: '0.73rem',
+            fontWeight: 600,
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 7,
+          }}
+        >
+          <LogOut size={13} />
+          <span>Cerrar sesión</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={{ display: 'flex', height: '100dvh', background: '#f9fafb', color: '#18181b', overflow: 'hidden' }}>
+      {/* ── BARRA LATERAL EJECUTIVA BLANCA (ESCRITORIO) ── */}
+      <aside
+        className="desktop-sidebar"
+        style={{
+          width: 244,
+          flexShrink: 0,
+          background: '#ffffff',
+          color: '#09090b',
+          borderRight: '1px solid #e4e4e7',
+          flexDirection: 'column',
+          height: '100%',
+          zIndex: 120,
+        }}
+      >
+        {renderSidebarContent(false)}
+      </aside>
+
+      {/* ── MENÚ LATERAL DESLIZABLE (PANTALLAS ANGOSTAS) ── */}
+      <AnimatePresence>
+        {mobileNavOpen && (
+          <div
+            onClick={() => setMobileNavOpen(false)}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(9, 9, 11, 0.45)',
+              zIndex: 1200,
+              display: 'flex',
+            }}
+          >
+            <motion.aside
+              initial={{ x: -260 }}
+              animate={{ x: 0 }}
+              exit={{ x: -260 }}
+              transition={{ duration: 0.16, ease: 'easeOut' }}
+              onClick={(e) => e.stopPropagation()}
               style={{
-                position: 'absolute',
-                top: 14,
-                left: 14,
-                zIndex: 400,
-                background: 'rgba(255,255,255,0.96)',
-                backdropFilter: 'blur(10px)',
-                border: '1px solid #cbd5e1',
-                borderRadius: 6,
-                padding: '6px 12px',
+                width: 256,
+                maxWidth: '84vw',
+                height: '100%',
+                background: '#ffffff',
+                color: '#09090b',
+                borderRight: '1px solid #d4d4d8',
                 display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                boxShadow: '0 4px 16px rgba(0,0,0,0.12)',
+                flexDirection: 'column',
               }}
             >
-              <Filter size={14} color="#475569" />
-              <select
-                value={filterEncuestador}
-                onChange={(e) => setFilterEncuestador(e.target.value)}
+              {renderSidebarContent(true)}
+            </motion.aside>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ── ÁREA DE TRABAJO PRINCIPAL ── */}
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#f9fafb' }}>
+        {/* ── BARRA SUPERIOR EJECUTIVA MÍNIMA ── */}
+        <header
+          className="admin-topbar"
+          style={{
+            background: '#ffffff',
+            borderBottom: '1px solid #eaecf0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexShrink: 0,
+            zIndex: 100,
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="mobile-menu-btn btn-secondary-hover"
+              aria-label="Abrir navegación"
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 2,
+                border: '1px solid #d4d4d8',
+                background: '#ffffff',
+                color: '#09090b',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              <Menu size={15} />
+            </button>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              <h1
+                style={{
+                  fontSize: '0.8rem',
+                  fontWeight: 700,
+                  margin: 0,
+                  color: '#09090b',
+                  letterSpacing: '0.05em',
+                  textTransform: 'uppercase',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {tabHeadingMap[activeTab]}
+              </h1>
+              <span className="hide-mobile" style={{ width: 1, height: 14, background: '#d4d4d8', flexShrink: 0 }} />
+              <span
+                className="hide-mobile"
+                style={{
+                  fontSize: '0.75rem',
+                  color: '#71717a',
+                  fontWeight: 500,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {formConfig?.projectName || 'Sistema de Toma de Datos en Tiempo Real'}
+              </span>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            <span
+              className="hide-mobile"
+              style={{
+                fontSize: '0.7rem',
+                color: '#71717a',
+                fontWeight: 500,
+                fontVariantNumeric: 'tabular-nums',
+                marginRight: 4,
+              }}
+            >
+              Actualizado {lastUpdated.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => loadData()}
+              style={S.headerBtn}
+              className="btn-secondary-hover"
+              title="Actualizar registros"
+            >
+              <RefreshCw size={12} className={loading ? 'spin' : ''} />
+              <span className="hide-mobile">Actualizar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              className="btn-primary-hover"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                height: 30,
+                padding: '0 12px',
+                borderRadius: 4,
+                border: '1px solid #18181b',
+                background: '#18181b',
+                color: '#ffffff',
+                fontSize: '0.72rem',
+                fontWeight: 600,
+                letterSpacing: '0.01em',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <FileSpreadsheet size={13} />
+              <span className="hide-mobile">Exportar (.xlsx)</span>
+            </button>
+          </div>
+        </header>
+
+        {/* ── TABLERO ARQUITECTÓNICO DE INDICADORES (LEDGER) ── */}
+        <div
+          style={{
+            background: '#ffffff',
+            borderBottom: '1px solid #e4e4e7',
+            display: 'flex',
+            alignItems: 'stretch',
+            flexShrink: 0,
+          }}
+          className="custom-scrollbar touch-scroll-x"
+        >
+          <button
+            type="button"
+            onClick={() => setFilterStatus('all')}
+            className="kpi-ledger-cell"
+            style={{
+              border: 'none',
+              borderRight: '1px solid #e4e4e7',
+              borderBottom: filterStatus === 'all' ? '2px solid #09090b' : '2px solid transparent',
+              background: filterStatus === 'all' ? '#fafafa' : '#ffffff',
+              textAlign: 'left',
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ fontSize: '0.59rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em', marginBottom: 2 }}>
+              Total Registros
+            </div>
+            <div style={{ fontSize: '1.02rem', fontWeight: 700, color: '#09090b', fontVariantNumeric: 'tabular-nums', lineHeight: 1.15 }}>
+              {surveys.length}
+            </div>
+          </button>
+
+          {winningCategory && totalSurveys > 0 && (
+            <div
+              className="kpi-ledger-cell"
+              style={{
+                borderRight: '1px solid #e4e4e7',
+                background: '#ffffff',
+                flexShrink: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'center',
+              }}
+            >
+              <div style={{ fontSize: '0.59rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em', marginBottom: 3 }}>
+                Predominante
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78rem', fontWeight: 600, color: '#09090b', whiteSpace: 'nowrap' }}>
+                <StatusDot conf={winningCategory.conf} size={7} />
+                <span>{winningCategory.label}</span>
+                <span style={{ color: '#71717a', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{winningPct}%</span>
+              </div>
+            </div>
+          )}
+
+          {semaforoCategories.map((item) => {
+            const isSelected = filterStatus === item.key;
+            const pct = totalSurveys > 0 ? Math.round((item.count / totalSurveys) * 100) : 0;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setFilterStatus(isSelected ? 'all' : item.key)}
+                className="kpi-ledger-cell"
+                style={{
+                  border: 'none',
+                  borderRight: '1px solid #e4e4e7',
+                  borderBottom: isSelected ? '2px solid #09090b' : '2px solid transparent',
+                  background: isSelected ? '#f4f4f5' : '#ffffff',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: '0.6rem',
+                    fontWeight: 600,
+                    color: isSelected ? '#09090b' : '#52525b',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.05em',
+                    marginBottom: 2,
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <StatusDot conf={item.conf} size={6} />
+                  <span>{item.label}</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, fontVariantNumeric: 'tabular-nums' }}>
+                  <span style={{ fontSize: '0.96rem', fontWeight: 700, color: '#09090b', lineHeight: 1.15 }}>{item.count}</span>
+                  <span style={{ fontSize: '0.68rem', color: '#71717a', fontWeight: 500 }}>{pct}%</span>
+                </div>
+              </button>
+            );
+          })}
+
+          {filterStatus !== 'all' && (
+            <div style={{ display: 'flex', alignItems: 'center', padding: '0 14px', marginLeft: 'auto', flexShrink: 0 }}>
+              <button
+                type="button"
+                onClick={() => setFilterStatus('all')}
                 style={{
                   background: 'transparent',
-                  border: 'none',
-                  color: '#0c2340',
-                  fontSize: '0.8rem',
+                  border: '1px solid #d4d4d8',
+                  borderRadius: 2,
+                  padding: '4px 10px',
+                  color: '#09090b',
+                  fontSize: '0.69rem',
                   fontWeight: 600,
-                  outline: 'none',
                   cursor: 'pointer',
+                  whiteSpace: 'nowrap',
                 }}
               >
-                <option value="all" style={{ background: '#ffffff', color: '#0c2340' }}>Todos los encuestadores</option>
-                {Array.from(new Set(surveys.map((s) => s.encuestador).filter(Boolean))).map((enc) => (
-                  <option key={enc} value={enc} style={{ background: '#ffffff', color: '#0c2340' }}>
-                    {enc}
-                  </option>
-                ))}
-              </select>
+                Ver todos
+              </button>
             </div>
+          )}
+        </div>
 
-            {/* Controles de Capas flotantes sobre el mapa (Fondo blanco institucional) */}
-            <div
-              style={{
-                position: 'absolute',
-                top: 14,
-                right: 60,
-                zIndex: 400,
-                background: 'rgba(255,255,255,0.96)',
-                backdropFilter: 'blur(10px)',
-                border: '1px solid #cbd5e1',
-                borderRadius: 6,
-                padding: 4,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 4,
-                boxShadow: '0 4px 16px rgba(0,0,0,0.12)',
-              }}
-            >
-              {/* Botón Satélite */}
+        {/* ── CUERPO DE MÓDULOS ── */}
+        <div style={{ flex: 1, position: 'relative', overflow: 'hidden', display: 'flex' }}>
+          {/* MÓDULO 1: MAPA EN TIEMPO REAL */}
+          <div
+            style={{
+              display: activeTab === 'map' ? 'flex' : 'none',
+              flex: 1,
+              position: 'relative',
+              width: '100%',
+              height: '100%',
+            }}
+          >
+            <div ref={mapContainerRef} style={{ width: '100%', height: '100%', zIndex: 1 }} />
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.geojson"
+              onChange={handleGeoJSONUpload}
+              style={{ display: 'none' }}
+            />
+
+            {/* Controles superiores unificados (sin superposiciones en celular) */}
+            <div className="map-top-overlay">
+              {/* Selector de Operador */}
+              <div className="map-operator-filter">
+                <Filter size={12} color="#52525b" style={{ flexShrink: 0 }} />
+                <select
+                  value={filterEncuestador}
+                  onChange={(e) => setFilterEncuestador(e.target.value)}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: '#09090b',
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
+                    outline: 'none',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <option value="all">Todos los operadores</option>
+                  {Array.from(new Set(surveys.map((s) => s.encuestador).filter(Boolean))).map((enc) => (
+                    <option key={enc} value={enc}>
+                      {enc}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Controles de Mapa */}
+              <div className="map-controls-bar custom-scrollbar">
+              {[
+                { id: 'satellite', label: 'Satélite HD', Icon: Home },
+                { id: 'google', label: 'Mapa', Icon: MapIcon },
+                { id: 'osm', label: 'Calles', Icon: Layers },
+              ].map(({ id, label, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setMapStyle(id)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '5px 9px',
+                    borderRadius: 3,
+                    border: mapStyle === id ? '1px solid #d4d4d8' : '1px solid transparent',
+                    background: mapStyle === id ? '#f4f4f5' : 'transparent',
+                    color: mapStyle === id ? '#18181b' : '#71717a',
+                    fontSize: '0.71rem',
+                    fontWeight: mapStyle === id ? 700 : 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Icon size={12} />
+                  <span>{label}</span>
+                </button>
+              ))}
+
+              <div style={{ width: 1, height: 18, background: '#e4e4e7', margin: '0 2px' }} />
+
               <button
-                onClick={() => setMapStyle('satellite')}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 6,
-                  border: 'none',
-                  background: mapStyle === 'satellite' ? '#0c2340' : 'transparent',
-                  color: mapStyle === 'satellite' ? '#ffffff' : '#334155',
-                  fontSize: '0.74rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                <Home size={13} />
-                <span>Casas (Satélite)</span>
-              </button>
-
-              {/* Botón Calles */}
-              <button
-                onClick={() => setMapStyle('streets')}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 6,
-                  border: 'none',
-                  background: mapStyle === 'streets' ? '#0c2340' : 'transparent',
-                  color: mapStyle === 'streets' ? '#ffffff' : '#334155',
-                  fontSize: '0.74rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                <Layers size={13} />
-                <span>Calles</span>
-              </button>
-
-              <div style={{ width: 1, height: 16, background: '#e2e8f0' }} />
-
-              {/* Toggle Manzanas */}
-              <button
-                onClick={() => setShowManzanas(!showManzanas)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${showManzanas ? '#dc2626' : '#cbd5e1'}`,
-                  background: showManzanas ? '#fef2f2' : 'transparent',
-                  color: showManzanas ? '#dc2626' : '#64748b',
-                  fontSize: '0.74rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                <span style={{ width: 8, height: 8, borderRadius: '50%', background: showManzanas ? '#dc2626' : '#94a3b8' }} />
-                <span>Manzanas ({manzanasData?.features?.length || 292})</span>
-              </button>
-
-              {/* Toggle Encuestadores en Vivo */}
-              <button
+                type="button"
                 onClick={() => setShowEncuestadores(!showEncuestadores)}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${showEncuestadores ? '#2563eb' : '#cbd5e1'}`,
-                  background: showEncuestadores ? '#eff6ff' : 'transparent',
-                  color: showEncuestadores ? '#2563eb' : '#64748b',
-                  fontSize: '0.74rem',
+                  padding: '5px 9px',
+                  borderRadius: 2,
+                  border: `1px solid ${showEncuestadores ? '#09090b' : '#d4d4d8'}`,
+                  background: showEncuestadores ? '#f4f4f5' : '#ffffff',
+                  color: showEncuestadores ? '#09090b' : '#71717a',
+                  fontSize: '0.71rem',
                   fontWeight: 600,
                   cursor: 'pointer',
                 }}
               >
-                <span style={{ width: 8, height: 8, borderRadius: '50%', background: showEncuestadores ? '#2563eb' : '#94a3b8' }} />
-                <span>Encuestadores ({liveEncuestadores.length})</span>
+                <span style={{ width: 6, height: 6, borderRadius: '50%', background: showEncuestadores ? '#09090b' : '#a1a1aa' }} />
+                <span>En Vivo ({liveEncuestadores.length})</span>
+              </button>
+
+              {customGeoJSON ? (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowGeoJSON(!showGeoJSON)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '5px 9px',
+                      borderRadius: 2,
+                      border: `1px solid ${showGeoJSON ? '#09090b' : '#d4d4d8'}`,
+                      background: showGeoJSON ? '#f4f4f5' : '#ffffff',
+                      color: showGeoJSON ? '#09090b' : '#71717a',
+                      fontSize: '0.71rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span>GeoJSON ({customGeoJSON.features.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRemoveGeoJSON}
+                    title="Quitar capa GeoJSON"
+                    style={{ background: 'transparent', border: 'none', color: '#52525b', cursor: 'pointer', padding: 4, display: 'flex' }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Cargar capa opcional de zonas (.geojson / .json)"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '5px 9px',
+                    borderRadius: 2,
+                    border: '1px solid #d4d4d8',
+                    background: '#ffffff',
+                    color: '#27272a',
+                    fontSize: '0.71rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Upload size={12} />
+                  <span>GeoJSON</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowLegendOverlay((v) => !v)}
+                title={showLegendOverlay ? 'Ocultar cuadro de clasificación' : 'Mostrar cuadro de clasificación'}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '5px 9px',
+                  borderRadius: 2,
+                  border: `1px solid ${showLegendOverlay ? '#09090b' : '#d4d4d8'}`,
+                  background: showLegendOverlay ? '#f4f4f5' : '#ffffff',
+                  color: showLegendOverlay ? '#09090b' : '#71717a',
+                  fontSize: '0.71rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {showLegendOverlay ? <Eye size={12} /> : <EyeOff size={12} />}
+                <span>Leyenda</span>
               </button>
 
               <button
-                onClick={handleFitAllManzanas}
-                title="Enfocar todo San Gabriel y Cristóbal Colón"
+                type="button"
+                onClick={handleLocateAdmin}
+                title="Mi ubicación GPS"
                 style={{
-                  background: '#f8fafc',
-                  border: '1px solid #cbd5e1',
-                  borderRadius: 6,
-                  padding: '5px 8px',
-                  color: '#0c2340',
+                  background: '#fafafa',
+                  border: '1px solid #d4d4d8',
+                  borderRadius: 2,
+                  padding: '5px 7px',
+                  color: '#09090b',
                   cursor: 'pointer',
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
+                }}
+              >
+                <Crosshair size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={handleFitAllData}
+                title="Ajustar vista a todos los registros"
+                style={{
+                  background: '#fafafa',
+                  border: '1px solid #d4d4d8',
+                  borderRadius: 2,
+                  padding: '5px 7px',
+                  color: '#09090b',
+                  cursor: 'pointer',
+                  display: 'flex',
                 }}
               >
                 <Navigation size={13} />
               </button>
-            </div>
-
-            {/* Leyenda Geográfica Inferior Izquierda (Fondo blanco formal) */}
-            <div
-              style={{
-                position: 'absolute',
-                bottom: 20,
-                left: 14,
-                zIndex: 400,
-                background: 'rgba(255,255,255,0.96)',
-                backdropFilter: 'blur(8px)',
-                border: '1px solid #cbd5e1',
-                borderRadius: 8,
-                padding: '10px 14px',
-                fontSize: '0.72rem',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 5,
-                boxShadow: '0 4px 16px rgba(0,0,0,0.1)',
-                color: '#334155',
-              }}
-            >
-              <span style={{ fontWeight: 600, color: '#0c2340', textTransform: 'uppercase', fontSize: '0.68rem', letterSpacing: '0.04em' }}>
-                Semaforización & Capas
-              </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#10b981' }} />
-                <span>Verde: Voto Seguro (Dr. Fabián Robles)</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#f59e0b' }} />
-                <span>Amarillo: Indeciso / Por definir</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#ef4444' }} />
-                <span>Rojo: No Vota / Rechazo</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#ffffff', border: '1px solid #64748b' }} />
-                <span>Blanco: Nadie en Domicilio</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#475569' }} />
-                <span>Plomo: No Trabajable (Sin casas)</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2, paddingTop: 4, borderTop: '1px dashed #cbd5e1' }}>
-                <span style={{ width: 12, height: 3, background: '#dc2626', borderRadius: 2 }} />
-                <span style={{ color: '#dc2626', fontWeight: 600 }}>Líneas Rojas: 292 Manzanas (CPV)</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 1 }}>
-                <span style={{ width: 10, height: 10, borderRadius: '50%', background: '#2563eb', border: '2px solid #ffffff', boxShadow: '0 0 6px #2563eb' }} />
-                <span style={{ color: '#2563eb', fontWeight: 600 }}>Punto Azul: Encuestador en vivo</span>
               </div>
             </div>
 
-            {/* Panel de detalle de punto seleccionado al presionar en el mapa (Fondo blanco) */}
+            {/* Leyenda Corporativa Arquitectónica (Editable y Ocultable) */}
+            {showLegendOverlay && (
+              <div
+                className="map-legend-box"
+                style={{
+                  background: 'rgba(255, 255, 255, 0.98)',
+                  border: '1px solid #e4e4e7',
+                  borderRadius: 6,
+                  padding: '11px 13px',
+                  fontSize: '0.71rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 5,
+                  boxShadow: '0 4px 16px rgba(0,0,0,0.08)',
+                  color: '#27272a',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingBottom: 5, marginBottom: 2, borderBottom: '1px solid #e4e4e7' }}>
+                  <span style={{ fontWeight: 700, color: '#09090b', textTransform: 'uppercase', fontSize: '0.62rem', letterSpacing: '0.09em' }}>
+                    {formConfig?.classificationTitle || 'Clasificación · ENSING'}
+                  </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <button
+                      type="button"
+                      title="Modificar u ocultar clasificaciones"
+                      onClick={() => {
+                        setOpenClassificationsInBuilder(true);
+                        setActiveTab('builder');
+                      }}
+                      style={{
+                        background: '#fafafa',
+                        border: '1px solid #d4d4d8',
+                        borderRadius: 2,
+                        width: 20,
+                        height: 20,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: '#27272a',
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                    >
+                      <Sliders size={10} />
+                    </button>
+                    <button
+                      type="button"
+                      title="Ocultar leyenda del mapa"
+                      onClick={() => setShowLegendOverlay(false)}
+                      style={{
+                        background: '#fafafa',
+                        border: '1px solid #d4d4d8',
+                        borderRadius: 2,
+                        width: 20,
+                        height: 20,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: '#52525b',
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                    >
+                      <EyeOff size={10} />
+                    </button>
+                  </div>
+                </div>
+
+                {semaforoCategories.length === 0 ? (
+                  <span style={{ fontSize: '0.68rem', color: '#71717a' }}>Todas las clasificaciones están ocultas</span>
+                ) : (
+                  semaforoCategories.map((cat) => (
+                    <div key={cat.key} style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <StatusDot conf={cat.conf} size={7} />
+                      <span style={{ fontWeight: 500 }}>{cat.label}</span>
+                    </div>
+                  ))
+                )}
+
+                {formConfig?.showLiveOperatorInLegend !== false && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 3, paddingTop: 6, borderTop: '1px solid #e4e4e7' }}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#09090b', border: '1.5px solid #ffffff', boxShadow: '0 0 0 1px #09090b' }} />
+                    <span style={{ color: '#09090b', fontWeight: 600 }}>Punto Negro: Operador en vivo</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Panel de Detalle del Registro Seleccionado (Lateral en escritorio / Hoja inferior en celular) */}
             <AnimatePresence>
               {selectedPoint && (
                 <motion.div
-                  initial={{ opacity: 0, x: 40, scale: 0.95 }}
-                  animate={{ opacity: 1, x: 0, scale: 1 }}
-                  exit={{ opacity: 0, x: 40, scale: 0.95 }}
-                  transition={{ duration: 0.2 }}
+                  initial={{ opacity: 0, y: 18 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 18 }}
+                  transition={{ duration: 0.16 }}
+                  className="map-detail-drawer"
                   style={{
-                    position: 'absolute',
-                    top: 14,
-                    right: 14,
-                    bottom: 14,
-                    zIndex: 1000,
-                    width: 340,
-                    maxWidth: 'calc(100% - 28px)',
-                    maxHeight: 'calc(100% - 28px)',
                     background: '#ffffff',
-                    border: '1.5px solid #cbd5e1',
-                    borderRadius: 8,
-                    boxShadow: '0 20px 40px rgba(0,0,0,0.25), 0 4px 12px rgba(0,0,0,0.1)',
-                    color: '#0c2340',
+                    border: '1px solid #e4e4e7',
+                    boxShadow: '0 10px 28px rgba(0,0,0,0.12)',
+                    color: '#18181b',
                     display: 'flex',
                     flexDirection: 'column',
                     overflow: 'hidden',
                   }}
                 >
-                  {/* Encabezado fijo superior siempre visible */}
-                  <div
-                    style={{
-                      padding: '14px 16px',
-                      borderBottom: '1px solid #e2e8f0',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      background: '#ffffff',
-                      flexShrink: 0,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                      <StatusDot conf={COLOR_CONFIG[selectedPoint.resultado_voto]} size={12} />
-                      <div style={{ minWidth: 0 }}>
-                        <h3 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 600, color: '#0c2340', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {selectedPoint.tipo_visita === 'nadie_en_casa'
-                            ? 'Nadie en Domicilio'
-                            : selectedPoint.tipo_visita === 'no_trabajable'
-                            ? 'Zona No Trabajable'
-                            : selectedPoint.nombre || 'Ciudadano Encuestado'}
-                        </h3>
-                        <span
+                  {(() => {
+                    const stKey = normalizeStatusKey(selectedPoint.status || selectedPoint.resultado_voto);
+                    const conf = statusConfig[stKey] || statusConfig.seguimiento;
+                    const answerEntries = Object.entries(selectedPoint.answers || {}).filter(
+                      ([, v]) => formatAnswerText(v) !== ''
+                    );
+
+                    return (
+                      <>
+                        <div
                           style={{
-                            fontSize: '0.68rem',
-                            fontWeight: 600,
-                            color: COLOR_CONFIG[selectedPoint.resultado_voto]?.text || '#2563eb',
-                            textTransform: 'uppercase',
+                            padding: '13px 16px',
+                            borderBottom: '1px solid #e4e4e7',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'flex-start',
+                            background: '#ffffff',
                           }}
                         >
-                          {COLOR_CONFIG[selectedPoint.resultado_voto]?.label}
-                        </span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedPoint(null)}
-                      title="Cerrar detalle"
-                      style={{
-                        background: '#f1f5f9',
-                        border: '1.5px solid #cbd5e1',
-                        color: '#0c2340',
-                        cursor: 'pointer',
-                        width: 32,
-                        height: 32,
-                        borderRadius: '50%',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                        boxShadow: '0 1px 3px rgba(0,0,0,0.08)',
-                      }}
-                    >
-                      <X size={18} strokeWidth={2.5} />
-                    </button>
-                  </div>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 4 }}>
+                              Ficha de Registro
+                            </div>
+                            <h3 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 700, color: '#09090b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {selectedPoint.referencia || 'Punto Registrado'}
+                            </h3>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 5 }}>
+                              <StatusDot conf={conf} size={7} />
+                              <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#3f3f46', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                                {conf.label}
+                              </span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleCloseDetail}
+                            style={{
+                              width: 26,
+                              height: 26,
+                              borderRadius: 2,
+                              background: '#ffffff',
+                              border: '1px solid #d4d4d8',
+                              color: '#3f3f46',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
 
-                  {/* Cuerpo desplazable con todo el contenido de la encuesta */}
-                  <div
-                    className="custom-scrollbar"
-                    style={{
-                      flex: 1,
-                      overflowY: 'auto',
-                      padding: '14px 16px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 8,
-                      fontSize: '0.78rem',
-                      color: '#334155',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                      <Users size={14} color="#2563eb" style={{ flexShrink: 0 }} />
-                      <span><strong>Encuestador:</strong> {selectedPoint.encuestador || 'No asignado'}</span>
-                    </div>
+                        <div
+                          className="custom-scrollbar"
+                          style={{ flex: 1, overflowY: 'auto', padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 8, fontSize: '0.78rem' }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#27272a' }}>
+                            <Users size={13} color="#71717a" />
+                            <span><strong style={{ color: '#09090b' }}>Operador:</strong> {selectedPoint.encuestador || 'N/A'}</span>
+                          </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                      <Clock size={14} color="#2563eb" style={{ flexShrink: 0 }} />
-                      <span>
-                        <strong>Fecha / Hora:</strong>{' '}
-                        {new Date(selectedPoint.fecha || selectedPoint.ts || selectedPoint.created_at).toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })}{' '}
-                        ({new Date(selectedPoint.fecha || selectedPoint.ts || selectedPoint.created_at).toLocaleDateString('es-EC')})
-                      </span>
-                    </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#27272a' }}>
+                            <Clock size={13} color="#71717a" />
+                            <span>
+                              <strong style={{ color: '#09090b' }}>Fecha:</strong>{' '}
+                              {new Date(selectedPoint.ts || selectedPoint.created_at).toLocaleString('es-EC')}
+                            </span>
+                          </div>
 
-                    {selectedPoint.manzana && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                        <Home size={14} color="#2563eb" style={{ flexShrink: 0 }} />
-                        <span><strong>Manzana (CPV):</strong> <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{selectedPoint.manzana}</span></span>
-                      </div>
-                    )}
+                          {selectedPoint.zona && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#27272a' }}>
+                              <MapPin size={13} color="#71717a" />
+                              <span><strong style={{ color: '#09090b' }}>Zona / Sector:</strong> {selectedPoint.zona}</span>
+                            </div>
+                          )}
 
-                    {selectedPoint.numero_medidor_casa && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                        <MapPin size={14} color="#2563eb" style={{ flexShrink: 0 }} />
-                        <span><strong>N° Medidor / Casa:</strong> {selectedPoint.numero_medidor_casa}</span>
-                      </div>
-                    )}
+                          {isPhotoValue(selectedPoint.photo_url) && (
+                            <div style={{ marginTop: 4 }}>
+                              <div style={{ fontSize: '0.62rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em', marginBottom: 6 }}>
+                                Evidencia Fotográfica
+                              </div>
+                              <img
+                                src={selectedPoint.photo_url}
+                                alt="Evidencia fotográfica"
+                                onClick={() =>
+                                  setPreviewPhoto({
+                                    src: selectedPoint.photo_url,
+                                    title: selectedPoint.referencia || 'Evidencia Fotográfica',
+                                  })
+                                }
+                                style={{
+                                  width: '100%',
+                                  maxHeight: 180,
+                                  objectFit: 'cover',
+                                  borderRadius: 4,
+                                  border: '1px solid #e4e4e7',
+                                  cursor: 'pointer',
+                                  display: 'block',
+                                }}
+                              />
+                            </div>
+                          )}
 
-                    {selectedPoint.descripcion_casa && (
-                      <div style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
-                        <strong style={{ fontSize: '0.7rem', color: '#64748b', display: 'block' }}>Descripción de la Vivienda:</strong>
-                        <span style={{ fontSize: '0.76rem', color: '#0c2340' }}>{selectedPoint.descripcion_casa}</span>
-                      </div>
-                    )}
+                          {answerEntries.length > 0 && (
+                            <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                              <div style={{ fontSize: '0.62rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em', paddingTop: 10, borderTop: '1px solid #e4e4e7' }}>
+                                Respuestas Registradas
+                              </div>
+                              {answerEntries.map(([qId, val]) => {
+                                const qDef = (formConfig?.questions || []).find((q) => q.id === qId);
+                                const label = qDef?.label || selectedPoint.question_labels?.[qId] || qId;
+                                const isImg = isPhotoValue(val);
+                                return (
+                                  <div key={qId} style={{ background: '#fafafa', padding: '8px 10px', borderRadius: 4, border: '1px solid #e4e4e7' }}>
+                                    <strong style={{ fontSize: '0.67rem', color: '#71717a', display: 'block', marginBottom: isImg ? 6 : 2, fontWeight: 600 }}>
+                                      {label}
+                                    </strong>
+                                    {isImg ? (
+                                      <img
+                                        src={val}
+                                        alt={label}
+                                        onClick={() => setPreviewPhoto({ src: val, title: `${selectedPoint.referencia || 'Registro'} · ${label}` })}
+                                        style={{
+                                          width: '100%',
+                                          maxHeight: 160,
+                                          objectFit: 'cover',
+                                          borderRadius: 4,
+                                          border: '1px solid #e4e4e7',
+                                          cursor: 'pointer',
+                                          display: 'block',
+                                        }}
+                                      />
+                                    ) : (
+                                      <span style={{ fontSize: '0.79rem', color: '#09090b', fontWeight: 600 }}>
+                                        {formatAnswerText(val)}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
 
-                    {selectedPoint.apoyo_robles && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 2 }}>
-                        <span style={{ fontSize: 14 }}></span>
-                        <span>
-                          <strong>¿Contamos con su apoyo?:</strong>{' '}
-                          <strong style={{ color: selectedPoint.apoyo_robles === 'si' ? '#16a34a' : selectedPoint.apoyo_robles === 'no' ? '#dc2626' : '#d97706' }}>
-                            {selectedPoint.apoyo_robles === 'si' ? 'Sí' : selectedPoint.apoyo_robles === 'no' ? 'No' : 'Tal vez / Por definir'}
-                          </strong>
-                        </span>
-                      </div>
-                    )}
+                          {selectedPoint.observaciones && (
+                            <div style={{ background: '#fafafa', padding: '8px 10px', borderRadius: 2, border: '1px solid #e4e4e7' }}>
+                              <strong style={{ fontSize: '0.67rem', color: '#71717a', display: 'block', marginBottom: 2, fontWeight: 600 }}>Observaciones</strong>
+                              <span style={{ fontSize: '0.78rem', color: '#27272a' }}>{selectedPoint.observaciones}</span>
+                            </div>
+                          )}
 
-                    {selectedPoint.problema_prioritario && (
-                      <div style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
-                        <strong style={{ fontSize: '0.7rem', color: '#dc2626', display: 'block' }}>Problema Prioritario Municipio:</strong>
-                        <span style={{ fontSize: '0.76rem', color: '#0c2340', fontWeight: 600 }}>
-                          {selectedPoint.problema_prioritario}
-                          {selectedPoint.problema_prioritario_otro ? ` (${selectedPoint.problema_prioritario_otro})` : ''}
-                        </span>
-                      </div>
-                    )}
+                          {selectedPoint.hasCoords && (
+                            <div style={{ fontSize: '0.7rem', color: '#71717a', fontFamily: 'monospace', marginTop: 4, paddingTop: 8, borderTop: '1px solid #f4f4f5' }}>
+                              GPS: {Number(selectedPoint.lat).toFixed(6)}, {Number(selectedPoint.lng).toFixed(6)}
+                              {(selectedPoint.gps_accuracy != null || selectedPoint.gps_source === 'manual_pin') && (
+                                <span style={{ display: 'block', fontFamily: 'inherit', marginTop: 3, fontWeight: 600, color: '#3f3f46' }}>
+                                  {getAccuracyQuality(selectedPoint.gps_accuracy, selectedPoint.gps_source).label}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
 
-                    {selectedPoint.podemos_regresar && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                        <span style={{ fontSize: 14 }}></span>
-                        <span>
-                          <strong>¿Podemos regresar?:</strong>{' '}
-                          <span style={{ color: selectedPoint.podemos_regresar === 'si' ? '#16a34a' : selectedPoint.podemos_regresar === 'no' ? '#dc2626' : '#d97706', fontWeight: 600 }}>
-                            {selectedPoint.podemos_regresar === 'si' ? 'Sí, con gusto' : selectedPoint.podemos_regresar === 'no' ? 'No regresar' : 'Quizás más adelante'}
-                          </span>
-                        </span>
-                      </div>
-                    )}
-
-                    {selectedPoint.problemas && (
-                      <div style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
-                        <strong style={{ fontSize: '0.7rem', color: '#64748b', display: 'block' }}>Otras Necesidades Reportadas:</strong>
-                        <span style={{ fontSize: '0.76rem', color: '#0c2340' }}>
-                          {Array.isArray(selectedPoint.problemas) ? selectedPoint.problemas.join(', ') : selectedPoint.problemas}
-                          {selectedPoint.problemas_otro ? ` (Otro: ${selectedPoint.problemas_otro})` : ''}
-                        </span>
-                      </div>
-                    )}
-
-                    {selectedPoint.observaciones && (
-                      <div style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
-                        <strong style={{ fontSize: '0.7rem', color: '#64748b', display: 'block' }}>Observaciones:</strong>
-                        <span style={{ fontSize: '0.76rem', color: '#0c2340' }}>{selectedPoint.observaciones}</span>
-                      </div>
-                    )}
-
-                    <div style={{ marginTop: 2, fontSize: '0.68rem', color: '#64748b' }}>
-                      GPS: {selectedPoint.lat?.toFixed?.(5) || selectedPoint.lat}, {selectedPoint.lng?.toFixed?.(5) || selectedPoint.lng}
-                    </div>
-                  </div>
-
-                  {/* Barra fija inferior con botones de acción y botón cerrar */}
-                  <div
-                    style={{
-                      padding: '10px 14px',
-                      borderTop: '1px solid #e2e8f0',
-                      background: '#f8fafc',
-                      display: 'flex',
-                      gap: 8,
-                      flexShrink: 0,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        mapInstanceRef.current?.flyTo([selectedPoint.lat, selectedPoint.lng], 20, { animate: true, duration: 0.8 });
-                      }}
-                      style={{
-                        flex: 1,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 6,
-                        height: 38,
-                        background: '#0c2340',
-                        border: 'none',
-                        borderRadius: 8,
-                        color: '#fff',
-                        fontWeight: 600,
-                        fontSize: '0.76rem',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <Home size={14} />
-                      <span>Zoom HD</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setSelectedPoint(null)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 5,
-                        height: 38,
-                        padding: '0 16px',
-                        background: '#ffffff',
-                        border: '1.5px solid #cbd5e1',
-                        borderRadius: 8,
-                        color: '#0c2340',
-                        fontWeight: 600,
-                        fontSize: '0.76rem',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <X size={15} strokeWidth={2.5} />
-                      <span>Cerrar</span>
-                    </button>
-                  </div>
+                        <div style={{ padding: '10px 14px', borderTop: '1px solid #e4e4e7', background: '#fafafa', display: 'flex', gap: 8 }}>
+                          {selectedPoint.hasCoords && (
+                            <button
+                              type="button"
+                              onClick={() => mapInstanceRef.current?.flyTo([selectedPoint.lat, selectedPoint.lng], 20, { animate: true, duration: 0.7 })}
+                              className="btn-primary-hover"
+                              style={{
+                                flex: 1,
+                                height: 34,
+                                borderRadius: 2,
+                                border: '1px solid #09090b',
+                                background: '#09090b',
+                                color: '#ffffff',
+                                fontWeight: 600,
+                                fontSize: '0.74rem',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Acercar Zoom
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleCloseDetail}
+                            className="btn-secondary-hover"
+                            style={{
+                              height: 34,
+                              padding: '0 14px',
+                              borderRadius: 2,
+                              border: '1px solid #d4d4d8',
+                              background: '#ffffff',
+                              color: '#27272a',
+                              fontWeight: 600,
+                              fontSize: '0.74rem',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Cerrar
+                          </button>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </motion.div>
               )}
             </AnimatePresence>
-        </div>
+          </div>
 
-        {/* PESTAÑA 2: ANALÍTICAS, PARTE POR ENCUESTADOR Y DESCARGA EXCEL */}
-        {activeTab === 'stats' && (
-          <div style={{ flex: 1, padding: 24, overflowY: 'auto', background: '#f8fafc' }} className="custom-scrollbar">
-            {/* ENCABEZADO DE LA SECCIÓN ESTADÍSTICA */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-              <div>
-                <h2 style={{ fontSize: '1.35rem', fontWeight: 600, margin: 0, color: '#0c2340' }}>
-                  Parte Estadístico y Balance de Terreno
-                </h2>
-                <p style={{ fontSize: '0.84rem', color: '#64748b', margin: '4px 0 0' }}>
-                  Consolidado general de encuestas · {surveys.length} {surveys.length === 1 ? 'visita procesada' : 'visitas procesadas'} en territorio
-                </p>
-              </div>
+          {/* MÓDULO 2: CONSTRUCTOR DE PREGUNTAS */}
+          {activeTab === 'builder' && (
+            <FormBuilder
+              formConfig={formConfig}
+              onSave={handleSaveFormConfig}
+              onPreviewField={onSwitchToFieldView}
+              defaultOpenClassifications={openClassificationsInBuilder}
+            />
+          )}
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                {/* BOTÓN PURGAR DATOS */}
+          {/* MÓDULO 3: ANALÍTICA Y BASE DE DATOS */}
+          {activeTab === 'stats' && (
+            <div style={{ flex: 1, overflowY: 'auto', background: '#f9fafb' }} className="custom-scrollbar admin-content-pad">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12, marginBottom: 20, paddingBottom: 14, borderBottom: '1px solid #e4e4e7' }}>
+                <div>
+                  <div style={{ fontSize: '0.62rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.12em', marginBottom: 4 }}>
+                    Informe Ejecutivo · ENSING
+                  </div>
+                  <h2 style={{ fontSize: '1.18rem', fontWeight: 700, margin: 0, color: '#09090b' }}>
+                    Analítica Consolidada y Base de Datos
+                  </h2>
+                  <p style={{ fontSize: '0.76rem', color: '#71717a', margin: '3px 0 0' }}>
+                    {formConfig?.projectName} · {surveys.length} {surveys.length === 1 ? 'registro consolidado' : 'registros consolidados'}
+                  </p>
+                </div>
                 <button
-                  onClick={handlePurgeAllData}
-                  disabled={purging}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 7,
-                    padding: '11px 16px',
-                    borderRadius: 6,
-                    border: '1px solid #d9b3b3',
-                    background: '#ffffff',
-                    color: '#b91c1c',
-                    fontWeight: 600,
-                    fontSize: '0.82rem',
-                    cursor: purging ? 'not-allowed' : 'pointer',
-                  }}
-                  title="Eliminar datos de prueba y restablecer a 0"
-                >
-                  <Trash2 size={16} color="#b91c1c" />
-                  <span>{purging ? 'Purgando…' : 'Limpiar Todo (0)'}</span>
-                </button>
-
-                {/* BOTÓN DESCARGAR EXCEL (.XLSX) */}
-                <button
+                  type="button"
                   onClick={handleExportExcel}
+                  className="btn-primary-hover"
                   style={{
-                    display: 'flex',
+                    display: 'inline-flex',
                     alignItems: 'center',
                     gap: 8,
-                    padding: '11px 20px',
-                    borderRadius: 6,
-                    border: 'none',
-                    background: '#1f4d3a',
-                    color: '#fff',
+                    height: 36,
+                    padding: '0 16px',
+                    borderRadius: 2,
+                    border: '1px solid #09090b',
+                    background: '#09090b',
+                    color: '#ffffff',
                     fontWeight: 600,
-                    fontSize: '0.85rem',
+                    fontSize: '0.76rem',
                     cursor: 'pointer',
-                    boxShadow: '0 4px 14px rgba(31, 77, 58, 0.22)',
                   }}
                 >
-                  <FileSpreadsheet size={18} />
+                  <FileSpreadsheet size={14} />
                   <span>Descargar Excel Completo (.xlsx)</span>
                 </button>
               </div>
-            </div>
 
-            {/* ── CARD PRINCIPAL: BALANCE GENERAL DE INTENCIÓN DE VOTO ── */}
-            <div
-              style={{
-                background: '#ffffff',
-                border: '1px solid #e2e8f0',
-                borderRadius: 4,
-                padding: '20px 24px',
-                marginBottom: 20,
-                boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div style={{ width: 36, height: 36, borderRadius: 4, background: '#f1f5f9', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <TrendingUp size={18} color="#0c2340" />
-                  </div>
+              {/* Balance de Clasificación */}
+              <div style={S.card}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
                   <div>
-                    <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: '#0c2340' }}>
-                      Balance General de Intención de Voto (Semaforización Territorial)
+                    <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 3 }}>
+                      Distribución General
+                    </div>
+                    <h3 style={{ margin: 0, fontSize: '0.94rem', fontWeight: 700, color: '#09090b' }}>
+                      Balance de Clasificación en Campo
                     </h3>
-                    <p style={{ margin: 0, fontSize: '0.78rem', color: '#64748b' }}>
-                      Distribución oficial de posicionamiento electoral en el Cantón Montúfar
-                    </p>
                   </div>
-                </div>
-
-                {winningCategory && totalSurveys > 0 && (
-                  <div
-                    style={{
-                      padding: '6px 14px',
-                      borderRadius: 4,
-                      background: winningCategory.conf.bgLight,
-                      border: `1px solid ${winningCategory.conf.border}`,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                  >
-                    <StatusDot conf={winningCategory.conf} size={10} />
-                    <div style={{ textAlign: 'right' }}>
-                      <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                        Tendencia Predominante
-                      </div>
-                      <div style={{ fontSize: '0.9rem', fontWeight: 600, color: winningCategory.conf.text }}>
-                        {winningCategory.label} ({winningPct}%)
-                      </div>
+                  {winningCategory && totalSurveys > 0 && (
+                    <div style={{ padding: '5px 10px', borderRadius: 2, background: '#fafafa', border: '1px solid #e4e4e7', display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <StatusDot conf={winningCategory.conf} size={7} />
+                      <span style={{ fontSize: '0.73rem', fontWeight: 600, color: '#09090b' }}>
+                        Predominante: {winningCategory.label} ({winningPct}%)
+                      </span>
                     </div>
-                  </div>
-                )}
-              </div>
-
-              {/* BARRAS DE PROGRESO DE LA SEMAFORIZACIÓN */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {semaforoCategories.map((cat) => {
-                  const pct = totalSurveys > 0 ? Math.round((cat.count / totalSurveys) * 100) : 0;
-                  const isWinner = winningCategory?.key === cat.key && cat.count > 0;
-                  return (
-                    <div key={cat.key}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', fontWeight: 600, marginBottom: 5 }}>
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#0c2340' }}>
-                          <StatusDot conf={cat.conf} />
-                          <span>{cat.label}</span>
-                          {isWinner && (
-                            <span style={{ background: '#f1f5f9', color: '#0c2340', border: '1px solid #cbd5e1', fontSize: '0.62rem', fontWeight: 600, padding: '1px 6px', borderRadius: 3, letterSpacing: '0.04em' }}>
-                              PREDOMINANTE
-                            </span>
-                          )}
-                        </span>
-                        <span style={{ color: cat.conf.text, fontWeight: 600 }}>
-                          {cat.count} {cat.count === 1 ? 'voto' : 'votos'} ({pct}%)
-                        </span>
-                      </div>
-                      <div style={{ height: 10, borderRadius: 99, background: '#f1f5f9', overflow: 'hidden' }}>
-                        <div
-                          style={{
-                            height: '100%',
-                            width: `${pct}%`,
-                            background: cat.conf.color,
-                            borderRadius: 99,
-                            transition: 'width 0.6s ease',
-                          }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* ── DOS CARDS DE DESGLOSE: RESPALDO Y REVISITA ── */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 20, marginBottom: 20 }}>
-              {/* WIDGET 1: ÍNDICE DE RESPALDO CIUDADANO */}
-              <div
-                style={{
-                  background: '#ffffff',
-                  border: '1px solid #e2e8f0',
-                  borderRadius: 4,
-                  padding: '20px 22px',
-                  boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 600, color: '#0c2340' }}>
-                      Índice de Respaldo Ciudadano (Dr. Fabián Robles)
-                    </h3>
-                    <p style={{ margin: 0, fontSize: '0.74rem', color: '#64748b' }}>
-                      Nivel de compromiso electoral manifestado en visitas domiciliarias
-                    </p>
-                  </div>
+                  )}
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 14 }}>
-                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 4, padding: '10px 8px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#15803d', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Sí Respalda</div>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '2px 0' }}>{apoyoCounts.si}</div>
-                    <div style={{ fontSize: '0.7rem', color: '#15803d', fontWeight: 600 }}>
-                      {totalApoyoRespuestas > 0 ? Math.round((apoyoCounts.si / totalApoyoRespuestas) * 100) : 0}%
-                    </div>
-                  </div>
-                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 4, padding: '10px 8px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#b45309', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Por Definir</div>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '2px 0' }}>{apoyoCounts.tal_vez}</div>
-                    <div style={{ fontSize: '0.7rem', color: '#b45309', fontWeight: 600 }}>
-                      {totalApoyoRespuestas > 0 ? Math.round((apoyoCounts.tal_vez / totalApoyoRespuestas) * 100) : 0}%
-                    </div>
-                  </div>
-                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 4, padding: '10px 8px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#b91c1c', textTransform: 'uppercase', letterSpacing: '0.04em' }}>No Respalda</div>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '2px 0' }}>{apoyoCounts.no}</div>
-                    <div style={{ fontSize: '0.7rem', color: '#b91c1c', fontWeight: 600 }}>
-                      {totalApoyoRespuestas > 0 ? Math.round((apoyoCounts.no / totalApoyoRespuestas) * 100) : 0}%
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ height: 6, borderRadius: 3, background: '#f1f5f9', overflow: 'hidden', display: 'flex' }}>
-                  <div style={{ height: '100%', width: `${totalApoyoRespuestas > 0 ? (apoyoCounts.si / totalApoyoRespuestas) * 100 : 0}%`, background: '#10b981' }} />
-                  <div style={{ height: '100%', width: `${totalApoyoRespuestas > 0 ? (apoyoCounts.tal_vez / totalApoyoRespuestas) * 100 : 0}%`, background: '#f59e0b' }} />
-                  <div style={{ height: '100%', width: `${totalApoyoRespuestas > 0 ? (apoyoCounts.no / totalApoyoRespuestas) * 100 : 0}%`, background: '#ef4444' }} />
-                </div>
-              </div>
-
-              {/* WIDGET 2: RECEPTIVIDAD CIUDADANA PARA SEGUIMIENTO TERRITORIAL */}
-              <div
-                style={{
-                  background: '#ffffff',
-                  border: '1px solid #e2e8f0',
-                  borderRadius: 4,
-                  padding: '20px 22px',
-                  boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 600, color: '#0c2340' }}>
-                      Receptividad Ciudadana para Seguimiento Territorial
-                    </h3>
-                    <p style={{ margin: 0, fontSize: '0.74rem', color: '#64748b' }}>
-                      Consentimiento para visitas de seguimiento y entrega de propuestas
-                    </p>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 14 }}>
-                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 4, padding: '10px 8px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#15803d', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Autoriza Visita</div>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '2px 0' }}>{regresarCounts.si}</div>
-                    <div style={{ fontSize: '0.7rem', color: '#15803d', fontWeight: 600 }}>
-                      {totalRegresarRespuestas > 0 ? Math.round((regresarCounts.si / totalRegresarRespuestas) * 100) : 0}%
-                    </div>
-                  </div>
-                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 4, padding: '10px 8px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#b45309', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Eventual</div>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '2px 0' }}>{regresarCounts.quizas}</div>
-                    <div style={{ fontSize: '0.7rem', color: '#b45309', fontWeight: 600 }}>
-                      {totalRegresarRespuestas > 0 ? Math.round((regresarCounts.quizas / totalRegresarRespuestas) * 100) : 0}%
-                    </div>
-                  </div>
-                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 4, padding: '10px 8px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#b91c1c', textTransform: 'uppercase', letterSpacing: '0.04em' }}>No Autoriza</div>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '2px 0' }}>{regresarCounts.no}</div>
-                    <div style={{ fontSize: '0.7rem', color: '#b91c1c', fontWeight: 600 }}>
-                      {totalRegresarRespuestas > 0 ? Math.round((regresarCounts.no / totalRegresarRespuestas) * 100) : 0}%
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ height: 6, borderRadius: 3, background: '#f1f5f9', overflow: 'hidden', display: 'flex' }}>
-                  <div style={{ height: '100%', width: `${totalRegresarRespuestas > 0 ? (regresarCounts.si / totalRegresarRespuestas) * 100 : 0}%`, background: '#10b981' }} />
-                  <div style={{ height: '100%', width: `${totalRegresarRespuestas > 0 ? (regresarCounts.quizas / totalRegresarRespuestas) * 100 : 0}%`, background: '#f59e0b' }} />
-                  <div style={{ height: '100%', width: `${totalRegresarRespuestas > 0 ? (regresarCounts.no / totalRegresarRespuestas) * 100 : 0}%`, background: '#ef4444' }} />
-                </div>
-              </div>
-            </div>
-
-            {/* ── CARD: MATRIZ SECTORIAL DE DEMANDAS Y PRIORIDADES CANTONALES ── */}
-            <div
-              style={{
-                background: '#ffffff',
-                border: '1px solid #e2e8f0',
-                borderRadius: 4,
-                padding: '20px 24px',
-                marginBottom: 20,
-                boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-                <div>
-                  <h3 style={{ fontSize: '1.05rem', fontWeight: 600, color: '#0c2340', margin: 0 }}>
-                    Matriz Sectorial de Demandas y Prioridades Cantonales
-                  </h3>
-                  <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '3px 0 0' }}>
-                    Consolidado de necesidades identificadas por los habitantes del Cantón
-                  </p>
-                </div>
-                <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#0c2340', background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '3px 8px', borderRadius: 4 }}>
-                  {problemasPrioritariosStats.reduce((a, b) => a + b.count, 0)} menciones registradas
-                </span>
-              </div>
-
-              {problemasPrioritariosStats.length === 0 ? (
-                <div style={{ padding: '16px 0', textAlign: 'center', color: '#94a3b8', fontSize: '0.82rem' }}>
-                  No se han registrado respuestas sobre prioridades cantonales aún.
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {problemasPrioritariosStats.map((item, idx) => (
-                    <div key={item.problema}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', fontWeight: 600, marginBottom: 4 }}>
-                        <span style={{ color: '#0c2340', display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <span style={{ width: 18, height: 18, borderRadius: 3, background: idx === 0 ? '#0c2340' : '#f1f5f9', color: idx === 0 ? '#fff' : '#64748b', fontSize: 10, fontWeight: 600, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-                            {idx + 1}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+                  {semaforoCategories.map((cat) => {
+                    const pct = totalSurveys > 0 ? Math.round((cat.count / totalSurveys) * 100) : 0;
+                    return (
+                      <div key={cat.key}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', fontWeight: 600, marginBottom: 5 }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 7, color: '#09090b' }}>
+                            <StatusDot conf={cat.conf} size={7} />
+                            <span>{cat.label}</span>
                           </span>
-                          <span>{item.problema}</span>
-                        </span>
-                        <span style={{ color: '#0c2340', fontWeight: 600 }}>
-                          {item.count} {item.count === 1 ? 'mención' : 'menciones'} ({item.pct}%)
-                        </span>
+                          <span style={{ color: '#09090b', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                            {cat.count} <span style={{ color: '#71717a', fontWeight: 500 }}>({pct}%)</span>
+                          </span>
+                        </div>
+                        <div style={{ height: 5, borderRadius: 1, background: '#f4f4f5', overflow: 'hidden' }}>
+                          <div style={{ height: '100%', width: `${pct}%`, background: cat.key === 'ausente' ? '#52525b' : cat.conf.color, borderRadius: 1, transition: 'width 0.4s ease' }} />
+                        </div>
                       </div>
-                      <div style={{ height: 6, borderRadius: 3, background: '#f1f5f9', overflow: 'hidden' }}>
-                        <div
-                          style={{
-                            height: '100%',
-                            width: `${item.pct}%`,
-                            background: idx === 0 ? '#0c2340' : '#64748b',
-                            borderRadius: 3,
-                            transition: 'width 0.5s ease',
-                          }}
-                        />
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Analíticas Dinámicas por Pregunta */}
+              {dynamicQuestionAnalytics.length > 0 && (
+                <div className="analytics-grid">
+                  {dynamicQuestionAnalytics.map(({ question, totalResponses, average, rows }) => (
+                    <div key={question.id} style={{ ...S.card, marginBottom: 0 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 14, paddingBottom: 10, borderBottom: '1px solid #f4f4f5' }}>
+                        <div>
+                          <h3 style={{ margin: 0, fontSize: '0.88rem', fontWeight: 700, color: '#09090b', lineHeight: 1.35 }}>
+                            {question.label}
+                          </h3>
+                          <p style={{ margin: '3px 0 0', fontSize: '0.71rem', color: '#71717a' }}>
+                            {totalResponses} {totalResponses === 1 ? 'respuesta registrada' : 'respuestas registradas'}
+                          </p>
+                        </div>
+                        {question.type === 'scale' && (
+                          <span
+                            style={{
+                              padding: '3px 9px',
+                              borderRadius: 4,
+                              background: '#f9fafb',
+                              border: '1px solid #e4e4e7',
+                              color: '#18181b',
+                              fontWeight: 700,
+                              fontSize: '0.74rem',
+                              whiteSpace: 'nowrap',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {average} / 5
+                          </span>
+                        )}
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+                        {rows.map((r, i) => (
+                          <div key={r.option}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem', fontWeight: 600, marginBottom: 4 }}>
+                              <span style={{ color: '#27272a' }}>{r.option}</span>
+                              <span style={{ color: '#09090b', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                                {r.count} <span style={{ color: '#71717a', fontWeight: 500 }}>({r.pct}%)</span>
+                              </span>
+                            </div>
+                            <div style={{ height: 5, borderRadius: 1, background: '#f4f4f5', overflow: 'hidden' }}>
+                              <div
+                                style={{
+                                  height: '100%',
+                                  width: `${r.pct}%`,
+                                  background: i === 0 ? '#09090b' : '#71717a',
+                                  borderRadius: 1,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     </div>
                   ))}
                 </div>
               )}
-            </div>
 
-            {/* ── DESEMPEÑO OPERATIVO POR BRIGADISTA Y COBERTURA TERRITORIAL ── */}
-            <div
-              style={{
-                background: '#ffffff',
-                border: '1px solid #e2e8f0',
-                borderRadius: 4,
-                padding: '20px 24px',
-                marginBottom: 20,
-                boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                <div>
-                  <h3 style={{ fontSize: '1.05rem', fontWeight: 600, color: '#0c2340', margin: 0 }}>
-                    Desempeño Operativo por Brigadista y Cobertura Territorial
+              {/* Rendimiento por Operador */}
+              <div style={S.card}>
+                <div style={{ marginBottom: 14 }}>
+                  <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 3 }}>
+                    Desempeño Operativo
+                  </div>
+                  <h3 style={{ margin: 0, fontSize: '0.94rem', fontWeight: 700, color: '#09090b' }}>
+                    Rendimiento por Operador
                   </h3>
-                  <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '4px 0 0' }}>
-                    Auditoría de visitas efectivas, balance de intención, manzanas censales y estado de conectividad
-                  </p>
                 </div>
-              </div>
-
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem', textAlign: 'left' }}>
-                  <thead>
-                    <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', color: '#475569' }}>
-                      <th style={{ padding: '12px 14px', fontWeight: 600 }}>Brigadista</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>Total</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>Voto Seguro</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>Indeciso</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>No Vota</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>Nadie Casa</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>No Trab.</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>Manzanas</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>% Respaldo</th>
-                      <th style={{ padding: '12px 14px', fontWeight: 600, textAlign: 'center' }}>Conectividad</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {encuestadoresStats.length === 0 ? (
-                      <tr>
-                        <td colSpan={10} style={{ padding: 20, textAlign: 'center', color: '#94a3b8' }}>
-                          No hay registros de brigadistas aún.
-                        </td>
+                <div className="touch-scroll-x">
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem', textAlign: 'left' }}>
+                    <thead>
+                      <tr style={{ background: '#fafafa', borderTop: '1px solid #e4e4e7', borderBottom: '1px solid #d4d4d8', color: '#52525b' }}>
+                        <th style={S.th}>Operador</th>
+                        <th style={{ ...S.th, textAlign: 'center' }}>Total</th>
+                        {visibleClassifications.map((c) => (
+                          <th key={c.id} style={{ ...S.th, textAlign: 'center' }}>{c.badgeText}</th>
+                        ))}
+                        <th style={{ ...S.th, textAlign: 'center' }}>% Principal</th>
+                        <th style={{ ...S.th, textAlign: 'center' }}>Estado GPS</th>
                       </tr>
-                    ) : (
-                      encuestadoresStats.map((e, idx) => (
-                        <tr
-                          key={e.email || idx}
-                          style={{
-                            borderBottom: '1px solid #f1f5f9',
-                            background: idx % 2 === 0 ? '#ffffff' : '#fcfcfd',
-                          }}
-                        >
-                          <td style={{ padding: '12px 14px', fontWeight: 600, color: '#0c2340' }}>
-                            <div>{e.nombre}</div>
-                            <div style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: 500 }}>{e.email}</div>
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center', fontWeight: 600, fontSize: '0.9rem', color: '#0c2340' }}>
-                            {e.total}
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center', fontWeight: 600, color: '#15803d' }}>
-                            {e.voto_seguro}
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center', fontWeight: 600, color: '#b45309' }}>
-                            {e.indeciso}
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center', fontWeight: 600, color: '#b91c1c' }}>
-                            {e.no_vota}
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center', fontWeight: 600, color: '#475569' }}>
-                            {e.nadie_en_casa}
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center', fontWeight: 600, color: '#475569' }}>
-                            {e.no_trabajable}
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                            <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#0c2340', background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '2px 8px', borderRadius: 4 }}>
-                              {e.manzanasCount || 0} mz
-                            </span>
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                            <span
-                              style={{
-                                padding: '2px 8px',
-                                borderRadius: 4,
-                                background: e.efectividad >= 50 ? '#f0fdf4' : '#fef2f2',
-                                color: e.efectividad >= 50 ? '#15803d' : '#b91c1c',
-                                border: `1px solid ${e.efectividad >= 50 ? '#bbf7d0' : '#fecaca'}`,
-                                fontWeight: 600,
-                                fontSize: '0.76rem',
-                              }}
-                            >
-                              {e.efectividad}%
-                            </span>
-                          </td>
-                          <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 5,
-                                fontSize: '0.72rem',
-                                fontWeight: 600,
-                                color: e.isOnline ? '#0c2340' : '#94a3b8',
-                              }}
-                            >
-                              <span
-                                style={{
-                                  width: 7,
-                                  height: 7,
-                                  borderRadius: '50%',
-                                  background: e.isOnline ? '#15803d' : '#cbd5e1',
-                                }}
-                              />
-                              {e.isOnline ? 'En línea' : 'Inactivo'}
-                            </span>
+                    </thead>
+                    <tbody>
+                      {encuestadoresStats.length === 0 ? (
+                        <tr>
+                          <td colSpan={4 + visibleClassifications.length} style={{ padding: 20, textAlign: 'center', color: '#71717a' }}>
+                            Sin actividad de operadores registrada.
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            {/* ── PADRÓN GENERAL DE REGISTROS Y CONTROL TERRITORIAL ── */}
-            <div
-              style={{
-                background: '#ffffff',
-                border: '1px solid #e2e8f0',
-                borderRadius: 4,
-                padding: '20px 24px',
-                boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
-                <div>
-                  <h3 style={{ fontSize: '1.05rem', fontWeight: 600, color: '#0c2340', margin: 0 }}>
-                    Padrón General de Registros y Control Territorial
-                  </h3>
-                  <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '3px 0 0' }}>
-                    Auditoría nominal y técnica de cada predio censado: georreferencia, brigadista, postura y demandas
-                  </p>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span style={{ fontSize: '0.76rem', color: '#64748b', fontWeight: 600 }}>
-                    Registros mostrados: <strong>{filteredTableSurveys.length}</strong> de {surveys.length}
-                  </span>
-                  <button
-                    onClick={handleExportExcel}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '7px 14px',
-                      borderRadius: 4,
-                      border: '1px solid #1f4d3a',
-                      background: '#1f4d3a',
-                      color: '#ffffff',
-                      fontSize: '0.78rem',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <FileSpreadsheet size={14} />
-                    <span>Exportar Base Oficial (.xlsx)</span>
-                  </button>
+                      ) : (
+                        encuestadoresStats.map((e, idx) => (
+                          <tr key={e.email || idx} style={{ borderBottom: '1px solid #f4f4f5' }}>
+                            <td style={S.td}>
+                              <div style={{ fontWeight: 600, color: '#09090b' }}>{e.nombre}</div>
+                              <div style={{ fontSize: '0.69rem', color: '#71717a' }}>{e.email}</div>
+                            </td>
+                            <td style={{ ...S.td, textAlign: 'center', fontWeight: 700, color: '#09090b' }}>{e.total}</td>
+                            {visibleClassifications.map((c) => (
+                              <td key={c.id} style={{ ...S.td, textAlign: 'center', color: '#3f3f46', fontWeight: 500 }}>
+                                {e[c.id] || 0}
+                              </td>
+                            ))}
+                            <td style={{ ...S.td, textAlign: 'center' }}>
+                              <span style={{ padding: '2px 7px', borderRadius: 2, background: '#fafafa', border: '1px solid #d4d4d8', color: '#09090b', fontWeight: 700, fontSize: '0.72rem' }}>
+                                {e.efectividad}%
+                              </span>
+                            </td>
+                            <td style={{ ...S.td, textAlign: 'center' }}>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.72rem', fontWeight: 600, color: e.isOnline ? '#09090b' : '#a1a1aa' }}>
+                                <span style={{ width: 6, height: 6, borderRadius: '50%', background: e.isOnline ? '#16a34a' : '#d4d4d8' }} />
+                                {e.isOnline ? 'En línea' : 'Inactivo'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
                 </div>
               </div>
 
-              {/* BARRA DE BÚSQUEDA Y FILTROS INTEGRADOS */}
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                  gap: 10,
-                  background: '#f8fafc',
-                  padding: '12px 14px',
-                  borderRadius: 8,
-                  border: '1px solid #e2e8f0',
-                  marginBottom: 16,
-                }}
-              >
-                {/* Búsqueda por texto libre */}
-                <div style={{ position: 'relative', gridColumn: 'span 2' }}>
-                  <Search size={14} color="#94a3b8" style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)' }} />
-                  <input
-                    type="text"
-                    placeholder="Buscar por ciudadano, encuestador, manzana, medidor o problema..."
-                    value={tableSearch}
-                    onChange={(e) => setTableSearch(e.target.value)}
-                    style={{
-                      width: '100%',
-                      height: 38,
-                      padding: '0 12px 0 34px',
-                      borderRadius: 8,
-                      border: '1px solid #cbd5e1',
-                      background: '#ffffff',
-                      fontSize: '0.8rem',
-                      color: '#0c2340',
-                      outline: 'none',
-                    }}
-                  />
-                  {tableSearch && (
-                    <button
-                      onClick={() => setTableSearch('')}
-                      style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: '#94a3b8' }}
-                    >
-                      <X size={14} />
-                    </button>
-                  )}
+              {/* Base de Datos Maestra */}
+              <div style={S.card}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                  <div>
+                    <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 3 }}>
+                      Auditoría y Trazabilidad
+                    </div>
+                    <h3 style={{ margin: 0, fontSize: '0.94rem', fontWeight: 700, color: '#09090b' }}>
+                      Registro Maestro de Datos
+                    </h3>
+                    <p style={{ margin: '2px 0 0', fontSize: '0.73rem', color: '#71717a' }}>
+                      Mostrando {filteredTableSurveys.length} de {surveys.length} registros
+                    </p>
+                  </div>
                 </div>
 
-                {/* Filtro por Semaforización */}
-                <select
-                  value={tableFilterStatus}
-                  onChange={(e) => setTableFilterStatus(e.target.value)}
-                  style={{
-                    height: 38,
-                    padding: '0 10px',
-                    borderRadius: 8,
-                    border: '1px solid #cbd5e1',
-                    background: '#ffffff',
-                    fontSize: '0.78rem',
-                    color: '#0c2340',
-                    fontWeight: 600,
-                  }}
-                >
-                  <option value="all">Semaforización: Todas</option>
-                  <option value="voto_seguro">Voto Seguro</option>
-                  <option value="indeciso">Indeciso</option>
-                  <option value="no_vota">No Vota / Rechazo</option>
-                  <option value="nadie_en_casa">Nadie en Casa</option>
-                  <option value="no_trabajable">No Trabajable</option>
-                </select>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10, marginBottom: 14 }}>
+                  <div style={{ position: 'relative' }}>
+                    <Search size={13} color="#71717a" style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }} />
+                    <input
+                      type="text"
+                      placeholder="Buscar en registros o respuestas..."
+                      value={tableSearch}
+                      onChange={(e) => setTableSearch(e.target.value)}
+                      style={{ ...S.filterInput, paddingLeft: 33 }}
+                    />
+                  </div>
 
-                {/* Filtro por Encuestador */}
-                <select
-                  value={tableFilterEncuestador}
-                  onChange={(e) => setTableFilterEncuestador(e.target.value)}
-                  style={{
-                    height: 38,
-                    padding: '0 10px',
-                    borderRadius: 8,
-                    border: '1px solid #cbd5e1',
-                    background: '#ffffff',
-                    fontSize: '0.78rem',
-                    color: '#0c2340',
-                    fontWeight: 600,
-                  }}
-                >
-                  <option value="all">Encuestador: Todos</option>
-                  {encuestadoresStats.map((e) => (
-                    <option key={e.email || e.nombre} value={e.nombre}>
-                      {e.nombre}
-                    </option>
-                  ))}
-                </select>
+                  <select value={tableFilterStatus} onChange={(e) => setTableFilterStatus(e.target.value)} style={S.filterInput}>
+                    <option value="all">Clasificación: Todas</option>
+                    {visibleClassifications.map((c) => (
+                      <option key={c.id} value={c.id}>{c.label}</option>
+                    ))}
+                  </select>
 
-                {/* Filtro por ¿Contamos con su apoyo? */}
-                <select
-                  value={tableFilterApoyo}
-                  onChange={(e) => setTableFilterApoyo(e.target.value)}
-                  style={{
-                    height: 38,
-                    padding: '0 10px',
-                    borderRadius: 8,
-                    border: '1px solid #cbd5e1',
-                    background: '#ffffff',
-                    fontSize: '0.78rem',
-                    color: '#0c2340',
-                    fontWeight: 600,
-                  }}
-                >
-                  <option value="all">¿Apoyo?: Todos</option>
-                  <option value="si">Sí apoya</option>
-                  <option value="tal_vez">Tal vez</option>
-                  <option value="no">No apoya</option>
-                </select>
-              </div>
+                  <select value={tableFilterEncuestador} onChange={(e) => setTableFilterEncuestador(e.target.value)} style={S.filterInput}>
+                    <option value="all">Operador: Todos</option>
+                    {encuestadoresStats.map((e) => (
+                      <option key={e.email || e.nombre} value={e.nombre}>{e.nombre}</option>
+                    ))}
+                  </select>
+                </div>
 
-              {/* TABLA PRINCIPAL DE REGISTROS COMPLETOS */}
-              <div style={{ overflowX: 'auto', maxHeight: 600 }} className="custom-scrollbar">
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem', textAlign: 'left' }}>
-                  <thead style={{ position: 'sticky', top: 0, zIndex: 10 }}>
-                    <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', color: '#475569' }}>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Estado</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Ciudadano</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Encuestador</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Manzana CPV</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Medidor / Casa</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Descripción Vivienda</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>¿Apoyo Robles?</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Problema Prioritario</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>¿Revisitar?</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Otras Necesidades</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600 }}>Fecha / Hora</th>
-                      <th style={{ padding: '10px 12px', fontWeight: 600, textAlign: 'center' }}>Acción</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredTableSurveys.length === 0 ? (
-                      <tr>
-                        <td colSpan={12} style={{ padding: 24, textAlign: 'center', color: '#94a3b8' }}>
-                          No se encontraron registros que coincidan con los filtros de búsqueda.
-                        </td>
+                <div className="show-mobile-only" style={{ fontSize: '0.67rem', color: '#71717a', marginBottom: 6 }}>
+                  Deslice horizontalmente la tabla para ver todas las columnas.
+                </div>
+
+                <div style={{ maxHeight: 540 }} className="custom-scrollbar touch-scroll-x">
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.76rem', textAlign: 'left' }}>
+                    <thead style={{ position: 'sticky', top: 0, zIndex: 10 }}>
+                      <tr style={{ background: '#fafafa', borderTop: '1px solid #e4e4e7', borderBottom: '1px solid #d4d4d8', color: '#52525b' }}>
+                        <th style={S.th}>Clasificación</th>
+                        <th style={S.th}>Referencia</th>
+                        <th style={S.th}>Operador</th>
+                        <th style={S.th}>Zona</th>
+                        {activeQuestions.map((q) => (
+                          <th key={q.id} style={{ ...S.th, maxWidth: 180 }}>{q.label}</th>
+                        ))}
+                        <th style={{ ...S.th, textAlign: 'center' }}>Foto</th>
+                        <th style={S.th}>Fecha / Hora</th>
+                        <th style={{ ...S.th, textAlign: 'center' }}>Mapa</th>
                       </tr>
-                    ) : (
-                      filteredTableSurveys.map((s, idx) => {
-                        const conf = COLOR_CONFIG[s.resultado_voto] || COLOR_CONFIG.indeciso;
-                        const dateStr = s.fecha || s.ts || s.created_at;
-                        return (
-                          <tr
-                            key={s.id || idx}
-                            style={{
-                              borderBottom: '1px solid #f1f5f9',
-                              background: idx % 2 === 0 ? '#ffffff' : '#fafafa',
-                            }}
-                          >
-                            {/* ESTADO / SEMAFORIZACIÓN */}
-                            <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
-                              <span
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 5,
-                                  color: conf.text,
-                                  background: conf.bgLight,
-                                  border: `1px solid ${conf.border}`,
-                                  padding: '2px 8px',
-                                  borderRadius: 6,
-                                  fontWeight: 600,
-                                  fontSize: '0.72rem',
-                                }}
-                              >
-                                <StatusDot conf={conf} size={8} />
-                                {conf.label}
-                              </span>
-                            </td>
-
-                            {/* CIUDADANO */}
-                            <td style={{ padding: '10px 12px', fontWeight: 600, color: '#0c2340' }}>
-                              <div>{s.nombre || (s.tipo_visita === 'nadie_en_casa' ? 'Nadie en domicilio' : s.tipo_visita === 'no_trabajable' ? 'Zona no trabajable' : 'Ciudadano')}</div>
-                              <div style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: 500 }}>{s.parroquia || 'Montúfar'}</div>
-                            </td>
-
-                            {/* ENCUESTADOR */}
-                            <td style={{ padding: '10px 12px', color: '#0c2340', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                              {s.encuestador || 'No asignado'}
-                            </td>
-
-                            {/* MANZANA CPV */}
-                            <td style={{ padding: '10px 12px' }}>
-                              <span style={{ fontFamily: 'monospace', fontWeight: 600, color: '#0c2340', background: '#f1f5f9', padding: '3px 7px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: '0.75rem' }}>
-                                {s.manzana || 'S/N'}
-                              </span>
-                            </td>
-
-                            {/* MEDIDOR O CASA */}
-                            <td style={{ padding: '10px 12px', color: '#334155', fontWeight: 600 }}>
-                              {s.numero_medidor_casa || s.numero_casa || '-'}
-                            </td>
-
-                            {/* DESCRIPCIÓN VIVIENDA */}
-                            <td style={{ padding: '10px 12px', color: '#64748b', maxWidth: 180 }}>
-                              <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={s.descripcion_casa}>
-                                {s.descripcion_casa || '-'}
-                              </span>
-                            </td>
-
-                            {/* ¿CONTAMOS CON SU APOYO? */}
-                            <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
-                              {s.apoyo_robles === 'si' ? (
-                                <span style={{ color: '#15803d', fontWeight: 600, background: '#ecfdf5', padding: '2px 8px', borderRadius: 6, border: '1px solid #bbf7d0', fontSize: '0.72rem' }}>
-                                  Sí Apoya
-                                </span>
-                              ) : s.apoyo_robles === 'tal_vez' ? (
-                                <span style={{ color: '#b45309', fontWeight: 600, background: '#fffbeb', padding: '2px 8px', borderRadius: 6, border: '1px solid #fde68a', fontSize: '0.72rem' }}>
-                                  Tal vez
-                                </span>
-                              ) : s.apoyo_robles === 'no' ? (
-                                <span style={{ color: '#b91c1c', fontWeight: 600, background: '#fef2f2', padding: '2px 8px', borderRadius: 6, border: '1px solid #d9b3b3', fontSize: '0.72rem' }}>
-                                  No Apoya
-                                </span>
-                              ) : (
-                                <span style={{ color: '#94a3b8' }}>-</span>
-                              )}
-                            </td>
-
-                            {/* PROBLEMA PRIORITARIO MUNICIPAL */}
-                            <td style={{ padding: '10px 12px', color: '#0c2340', fontWeight: 600, maxWidth: 200 }}>
-                              <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={s.problema_prioritario || ''}>
-                                {s.problema_prioritario || '-'}
-                              </span>
-                            </td>
-
-                            {/* ¿PODEMOS REGRESAR? */}
-                            <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
-                              {s.podemos_regresar === 'si' ? (
-                                <span style={{ color: '#15803d', fontWeight: 600, fontSize: '0.72rem' }}>Sí con gusto</span>
-                              ) : s.podemos_regresar === 'quizas' ? (
-                                <span style={{ color: '#b45309', fontWeight: 600, fontSize: '0.72rem' }}>Quizás</span>
-                              ) : s.podemos_regresar === 'no' ? (
-                                <span style={{ color: '#b91c1c', fontWeight: 600, fontSize: '0.72rem' }}>No regresar</span>
-                              ) : (
-                                <span style={{ color: '#94a3b8' }}>-</span>
-                              )}
-                            </td>
-
-                            {/* OTRAS NECESIDADES */}
-                            <td style={{ padding: '10px 12px', color: '#64748b', maxWidth: 160 }}>
-                              <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {Array.isArray(s.problemas) ? s.problemas.join(', ') : (s.problemas || '-')}
-                              </span>
-                            </td>
-
-                            {/* FECHA / HORA */}
-                            <td style={{ padding: '10px 12px', color: '#64748b', whiteSpace: 'nowrap' }}>
-                              {dateStr ? new Date(dateStr).toLocaleString('es-EC', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '-'}
-                            </td>
-
-                            {/* ACCIÓN: VER EN MAPA */}
-                            <td style={{ padding: '10px 12px', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                              {s.lat && s.lng ? (
-                                <button
-                                  onClick={() => {
-                                    setActiveTab('map');
-                                    setSelectedPoint(s);
-                                    setTimeout(() => {
-                                      mapInstanceRef.current?.flyTo([s.lat, s.lng], 19, { animate: true, duration: 0.8 });
-                                    }, 200);
-                                  }}
+                    </thead>
+                    <tbody>
+                      {filteredTableSurveys.length === 0 ? (
+                        <tr>
+                          <td colSpan={7 + activeQuestions.length} style={{ padding: 24, textAlign: 'center', color: '#71717a' }}>
+                            No se encontraron registros con los filtros actuales.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredTableSurveys.map((s, idx) => {
+                          const stKey = normalizeStatusKey(s.status || s.resultado_voto);
+                          const conf = statusConfig[stKey] || statusConfig.seguimiento;
+                          const dateStr = s.ts || s.created_at;
+                          const rowPhoto =
+                            (isPhotoValue(s.photo_url) ? s.photo_url : '') ||
+                            Object.values(s.answers || {}).find((v) => isPhotoValue(v)) ||
+                            '';
+                          return (
+                            <tr key={s.id || idx} style={{ borderBottom: '1px solid #f4f4f5', background: idx % 2 === 0 ? '#ffffff' : '#fafafa' }}>
+                              <td style={{ ...S.td, whiteSpace: 'nowrap' }}>
+                                <span
                                   style={{
                                     display: 'inline-flex',
                                     alignItems: 'center',
-                                    gap: 4,
-                                    padding: '4px 8px',
-                                    borderRadius: 6,
-                                    border: '1px solid #cbd5e1',
-                                    background: '#ffffff',
-                                    color: '#0c2340',
-                                    fontSize: '0.72rem',
+                                    gap: 7,
+                                    color: '#09090b',
                                     fontWeight: 600,
-                                    cursor: 'pointer',
+                                    fontSize: '0.73rem',
                                   }}
-                                  title="Localizar vivienda y punto en el Mapa"
                                 >
-                                  <MapPin size={12} color="#0c2340" />
-                                  <span>Ver Mapa</span>
-                                </button>
-                              ) : (
-                                <span style={{ color: '#cbd5e1', fontSize: '0.7rem' }}>Sin GPS</span>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                                  <StatusDot conf={conf} size={7} />
+                                  {conf.label}
+                                </span>
+                              </td>
+                              <td style={{ ...S.td, fontWeight: 600, color: '#09090b' }}>{s.referencia || 'Punto'}</td>
+                              <td style={{ ...S.td, whiteSpace: 'nowrap', color: '#27272a' }}>{s.encuestador || '-'}</td>
+                              <td style={{ ...S.td, color: '#52525b' }}>{s.zona || '-'}</td>
+                              {activeQuestions.map((q) => {
+                                const rawVal = s.answers?.[q.id];
+                                if (isPhotoValue(rawVal)) {
+                                  return (
+                                    <td key={q.id} style={{ ...S.td, whiteSpace: 'nowrap' }}>
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewPhoto({ src: rawVal, title: `${s.referencia || 'Registro'} · ${q.label}` })}
+                                        className="btn-secondary-hover"
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: 5,
+                                          padding: '3px 8px',
+                                          borderRadius: 4,
+                                          border: '1px solid #e4e4e7',
+                                          background: '#ffffff',
+                                          color: '#18181b',
+                                          fontSize: '0.69rem',
+                                          fontWeight: 600,
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        <Camera size={11} /> Ver foto
+                                      </button>
+                                    </td>
+                                  );
+                                }
+                                const txt = formatAnswerText(rawVal);
+                                return (
+                                  <td key={q.id} style={{ ...S.td, maxWidth: 200, color: txt ? '#09090b' : '#a1a1aa' }}>
+                                    <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={txt}>
+                                      {txt || '—'}
+                                    </span>
+                                  </td>
+                                );
+                              })}
+                              <td style={{ ...S.td, textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                {rowPhoto ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewPhoto({ src: rowPhoto, title: s.referencia || 'Evidencia Fotográfica' })}
+                                    className="btn-secondary-hover"
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 5,
+                                      padding: '3px 8px',
+                                      borderRadius: 4,
+                                      border: '1px solid #e4e4e7',
+                                      background: '#ffffff',
+                                      color: '#18181b',
+                                      fontSize: '0.69rem',
+                                      fontWeight: 600,
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <Camera size={11} /> Ver
+                                  </button>
+                                ) : (
+                                  <span style={{ color: '#a1a1aa', fontSize: '0.69rem' }}>—</span>
+                                )}
+                              </td>
+                              <td style={{ ...S.td, whiteSpace: 'nowrap', color: '#71717a' }}>
+                                {dateStr ? new Date(dateStr).toLocaleString('es-EC', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '-'}
+                              </td>
+                              <td style={{ ...S.td, textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                {s.hasCoords ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveTab('map');
+                                      setSelectedPoint(s);
+                                      setTimeout(() => {
+                                        mapInstanceRef.current?.flyTo([s.lat, s.lng], 18, { animate: true, duration: 0.7 });
+                                      }, 180);
+                                    }}
+                                    className="btn-secondary-hover"
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      padding: '4px 8px',
+                                      borderRadius: 2,
+                                      border: '1px solid #d4d4d8',
+                                      background: '#ffffff',
+                                      color: '#09090b',
+                                      fontSize: '0.7rem',
+                                      fontWeight: 600,
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <MapPin size={11} /> Ver
+                                  </button>
+                                ) : (
+                                  <span style={{ color: '#a1a1aa', fontSize: '0.69rem' }}>Sin GPS</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* PESTAÑA 3: GESTIÓN DE ENCUESTADORES Y ADMINISTRADORES */}
-        {activeTab === 'users' && (
-          <div style={{ flex: 1, padding: 24, overflowY: 'auto', background: '#f8fafc' }} className="custom-scrollbar">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-              <div>
-                <h2 style={{ fontSize: '1.25rem', fontWeight: 600, margin: 0, color: '#0c2340' }}>
-                  Registro Oficial de Personal Operativo y Accesos
-                </h2>
-                <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '4px 0 0' }}>
-                  Control de credenciales, roles asignados y acreditación de brigadistas territoriales
-                </p>
-              </div>
-
-              <button
-                onClick={() => setShowUserModal(true)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '9px 16px',
-                  borderRadius: 4,
-                  border: 'none',
-                  background: '#0c2340',
-                  color: '#ffffff',
-                  fontWeight: 600,
-                  fontSize: '0.82rem',
-                  cursor: 'pointer',
-                  boxShadow: '0 1px 3px rgba(15,23,42,0.15)',
-                }}
-              >
-                <UserPlus size={15} /> Acreditar Nuevo Personal Operativo
-              </button>
-            </div>
-
-            {/* Listado de usuarios */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
-              {encuestadoresStats.map((u) => (
-                <div
-                  key={u.id || u.email}
+          {/* MÓDULO 4: EQUIPO Y ACCESOS */}
+          {activeTab === 'users' && (
+            <div style={{ flex: 1, overflowY: 'auto', background: '#f9fafb' }} className="custom-scrollbar admin-content-pad">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12, marginBottom: 20, paddingBottom: 14, borderBottom: '1px solid #e4e4e7' }}>
+                <div>
+                  <div style={{ fontSize: '0.62rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.12em', marginBottom: 4 }}>
+                    Directorio Corporativo · ENSING
+                  </div>
+                  <h2 style={{ fontSize: '1.18rem', fontWeight: 700, margin: 0, color: '#09090b' }}>
+                    Equipo Operativo y Control de Accesos
+                  </h2>
+                  <p style={{ fontSize: '0.76rem', color: '#71717a', margin: '3px 0 0' }}>
+                    Administración de credenciales de operadores de campo y administradores
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowUserModal(true)}
+                  className="btn-primary-hover"
                   style={{
-                    background: '#ffffff',
-                    border: `1.5px solid ${u.rol === 'admin' ? '#0c2340' : '#e2e8f0'}`,
-                    borderRadius: 8,
-                    padding: 18,
-                    boxShadow: '0 2px 6px rgba(0,0,0,0.04)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    height: 36,
+                    padding: '0 16px',
+                    borderRadius: 2,
+                    border: '1px solid #09090b',
+                    background: '#09090b',
+                    color: '#ffffff',
+                    fontWeight: 600,
+                    fontSize: '0.76rem',
+                    cursor: 'pointer',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
-                    <div>
-                      <h4 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 600, color: '#0c2340' }}>{u.nombre}</h4>
-                      <span style={{ fontSize: '0.76rem', color: '#64748b' }}>{u.email}</span>
+                  <UserPlus size={14} /> Nuevo Usuario
+                </button>
+              </div>
+
+              <div className="users-grid">
+                {encuestadoresStats.map((u) => (
+                  <div
+                    key={u.id || u.email}
+                    style={{
+                      background: '#ffffff',
+                      border: '1px solid #eaecf0',
+                      borderRadius: 6,
+                      padding: 18,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 12 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <h4 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 700, color: '#18181b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {u.nombre}
+                        </h4>
+                        <span style={{ fontSize: '0.73rem', color: '#71717a', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {u.email}
+                        </span>
+                      </div>
+                      <span
+                        style={{
+                          fontSize: '0.6rem',
+                          fontWeight: 700,
+                          padding: '3px 8px',
+                          borderRadius: 4,
+                          background: u.rol === 'admin' ? '#f4f4f5' : '#ffffff',
+                          color: u.rol === 'admin' ? '#18181b' : '#52525b',
+                          border: `1px solid ${u.rol === 'admin' ? '#d4d4d8' : '#e4e4e7'}`,
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.07em',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {u.rol === 'admin' ? 'Admin' : 'Operador'}
+                      </span>
                     </div>
-                    <span
-                      style={{
-                        fontSize: '0.68rem',
-                        fontWeight: 600,
-                        padding: '3px 8px',
-                        borderRadius: 6,
-                        background: u.rol === 'admin' ? '#fef2f2' : '#eff6ff',
-                        color: u.rol === 'admin' ? '#dc2626' : '#2563eb',
-                        border: `1px solid ${u.rol === 'admin' ? '#fecaca' : '#bfdbfe'}`,
-                        textTransform: 'uppercase',
-                      }}
-                    >
-                      {u.rol === 'admin' ? 'Administrador' : 'Encuestador'}
-                    </span>
-                  </div>
 
-                  <div style={{ borderTop: '1px dashed #e2e8f0', paddingTop: 10, marginTop: 10, display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem' }}>
-                    <span style={{ color: '#64748b' }}>Visitas levantadas:</span>
-                    <strong style={{ color: '#0c2340' }}>{u.total} encuestas</strong>
-                  </div>
+                    <div style={{ borderTop: '1px solid #f4f4f5', paddingTop: 10, display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem' }}>
+                      <span style={{ color: '#71717a' }}>Registros capturados</span>
+                      <strong style={{ color: '#09090b', fontVariantNumeric: 'tabular-nums' }}>{u.total}</strong>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem', marginTop: 6 }}>
+                      <span style={{ color: '#71717a' }}>Tasa principal</span>
+                      <strong style={{ color: '#09090b', fontVariantNumeric: 'tabular-nums' }}>{u.positivo || 0} ({u.efectividad}%)</strong>
+                    </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginTop: 4 }}>
-                    <span style={{ color: '#64748b' }}>Votos Seguros logrados:</span>
-                    <strong style={{ color: '#16a34a' }}>{u.voto_seguro} ({u.efectividad}%)</strong>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 10, borderTop: '1px solid #f4f4f5' }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.69rem', fontWeight: 600, color: u.isOnline ? '#09090b' : '#a1a1aa' }}>
+                        <span style={{ width: 6, height: 6, borderRadius: '50%', background: u.isOnline ? '#16a34a' : '#d4d4d8' }} />
+                        {u.isOnline ? 'Activo en campo' : 'Desconectado'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteUser(u)}
+                        className="btn-secondary-hover"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          background: '#ffffff',
+                          border: '1px solid #d4d4d8',
+                          color: '#52525b',
+                          borderRadius: 2,
+                          padding: '4px 10px',
+                          fontSize: '0.7rem',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Trash2 size={11} /> Eliminar
+                      </button>
+                    </div>
                   </div>
-
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10, paddingTop: 8, borderTop: '1px solid #f1f5f9' }}>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteUser(u)}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 5,
-                        background: '#ffffff',
-                        border: '1px solid #fca5a5',
-                        color: '#dc2626',
-                        borderRadius: 6,
-                        padding: '4px 10px',
-                        fontSize: '0.72rem',
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                      }}
-                      title="Eliminar usuario de la base de datos y retirar del mapa"
-                    >
-                      <Trash2 size={12} color="#dc2626" />
-                      <span>Eliminar usuario</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
-      {/* ── MODAL: CREAR NUEVO ADMINISTRADOR O ENCUESTADOR ── */}
+      {/* ── MODAL CREAR USUARIO (ESTÁNDAR EDITORIAL MONOCROMÁTICO) ── */}
       <AnimatePresence>
         {showUserModal && (
           <div
+            onClick={() => setShowUserModal(false)}
             style={{
               position: 'fixed',
               inset: 0,
-              background: 'rgba(15,23,42,0.6)',
-              backdropFilter: 'blur(8px)',
-              zIndex: 1000,
+              background: 'rgba(24, 24, 27, 0.34)',
+              backdropFilter: 'blur(2px)',
+              zIndex: 1300,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -2620,186 +2523,283 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
             }}
           >
             <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 8 }}
+              transition={{ duration: 0.14 }}
+              onClick={(e) => e.stopPropagation()}
               style={{
-                width: 420,
+                width: 430,
                 maxWidth: '100%',
+                maxHeight: '90dvh',
+                overflowY: 'auto',
                 background: '#ffffff',
-                border: '1px solid #cbd5e1',
-                borderRadius: 8,
-                padding: '24px 28px',
-                boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)',
-                color: '#0c2340',
+                border: '1px solid #e4e4e7',
+                borderRadius: 6,
+                boxShadow: '0 20px 44px rgba(0,0,0,0.12)',
+                color: '#18181b',
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div style={{ width: 36, height: 36, borderRadius: 6, background: '#eff6ff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <UserPlus size={18} color="#2563eb" />
+              <div style={{ padding: '16px 22px 14px', borderBottom: '1px solid #e4e4e7', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                <div>
+                  <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.12em', marginBottom: 4 }}>
+                    ENSING · Control de Accesos
                   </div>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>Crear Usuario</h3>
-                    <p style={{ margin: 0, fontSize: '0.74rem', color: '#64748b' }}>Registro oficial en la base de datos</p>
-                  </div>
+                  <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 700, color: '#09090b' }}>
+                    Registrar Nuevo Usuario
+                  </h3>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setShowUserModal(false)}
-                  style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}
+                  aria-label="Cerrar"
+                  style={{
+                    width: 26,
+                    height: 26,
+                    borderRadius: 2,
+                    border: '1px solid #e4e4e7',
+                    background: '#ffffff',
+                    color: '#52525b',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
                 >
-                  <X size={20} />
+                  <X size={14} />
                 </button>
               </div>
 
-              <form onSubmit={handleCreateUser} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <form onSubmit={handleCreateUser} style={{ padding: '18px 22px 22px', display: 'flex', flexDirection: 'column', gap: 13 }}>
                 <div>
-                  <label style={{ fontSize: '0.74rem', fontWeight: 600, color: '#475569', display: 'block', marginBottom: 4 }}>
-                    Rol del Usuario
-                  </label>
-                  <div style={{ display: 'flex', gap: 10 }}>
-                    <button
-                      type="button"
-                      onClick={() => setNewUserRole('admin')}
-                      style={{
-                        flex: 1,
-                        padding: '10px',
-                        borderRadius: 6,
-                        border: `1.5px solid ${newUserRole === 'admin' ? '#dc2626' : '#cbd5e1'}`,
-                        background: newUserRole === 'admin' ? '#fef2f2' : '#ffffff',
-                        color: newUserRole === 'admin' ? '#dc2626' : '#64748b',
-                        fontWeight: 600,
-                        fontSize: '0.8rem',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      Administrador
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setNewUserRole('encuestador')}
-                      style={{
-                        flex: 1,
-                        padding: '10px',
-                        borderRadius: 6,
-                        border: `1.5px solid ${newUserRole === 'encuestador' ? '#2563eb' : '#cbd5e1'}`,
-                        background: newUserRole === 'encuestador' ? '#eff6ff' : '#ffffff',
-                        color: newUserRole === 'encuestador' ? '#2563eb' : '#64748b',
-                        fontWeight: 600,
-                        fontSize: '0.8rem',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      Encuestador
-                    </button>
+                  <label style={S.modalLabel}>Rol asignado</label>
+                  <div style={{ display: 'flex', gap: 4, padding: 3, background: '#f4f4f5', border: '1px solid #e4e4e7', borderRadius: 4 }}>
+                    {[
+                      { id: 'encuestador', label: 'Operador de Campo' },
+                      { id: 'admin', label: 'Administrador' },
+                    ].map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => setNewUserRole(r.id)}
+                        style={{
+                          flex: 1,
+                          height: 32,
+                          borderRadius: 3,
+                          border: newUserRole === r.id ? '1px solid #e4e4e7' : '1px solid transparent',
+                          background: newUserRole === r.id ? '#ffffff' : 'transparent',
+                          color: newUserRole === r.id ? '#18181b' : '#71717a',
+                          fontWeight: 600,
+                          fontSize: '0.75rem',
+                          cursor: 'pointer',
+                          boxShadow: newUserRole === r.id ? '0 1px 2px rgba(0,0,0,0.04)' : 'none',
+                        }}
+                      >
+                        {r.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '0.74rem', fontWeight: 600, color: '#475569', display: 'block', marginBottom: 4 }}>
-                    Nombre Completo
-                  </label>
+                  <label style={S.modalLabel}>Nombre Completo</label>
                   <input
                     type="text"
                     required
-                    placeholder="Ej. Ing. Roberto Cadena"
+                    placeholder="Ej. Ana Torres"
                     value={newUserName}
                     onChange={(e) => setNewUserName(e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      borderRadius: 6,
-                      border: '1.5px solid #cbd5e1',
-                      background: '#f8fafc',
-                      color: '#0c2340',
-                      fontSize: '0.85rem',
-                      boxSizing: 'border-box',
-                      outline: 'none',
-                    }}
+                    style={S.filterInput}
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '0.74rem', fontWeight: 600, color: '#475569', display: 'block', marginBottom: 4 }}>
-                    Correo Electrónico
-                  </label>
+                  <label style={S.modalLabel}>Correo Electrónico</label>
                   <input
                     type="email"
                     required
-                    placeholder="usuario@montufar.gob.ec"
+                    placeholder="usuario@ensing.com"
                     value={newUserEmail}
                     onChange={(e) => setNewUserEmail(e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      borderRadius: 6,
-                      border: '1.5px solid #cbd5e1',
-                      background: '#f8fafc',
-                      color: '#0c2340',
-                      fontSize: '0.85rem',
-                      boxSizing: 'border-box',
-                      outline: 'none',
-                    }}
+                    style={S.filterInput}
                   />
                 </div>
 
                 <div>
-                  <label style={{ fontSize: '0.74rem', fontWeight: 600, color: '#475569', display: 'block', marginBottom: 4 }}>
-                    Contraseña de Acceso
-                  </label>
+                  <label style={S.modalLabel}>Contraseña</label>
                   <input
                     type="password"
                     required
                     placeholder="••••••••"
                     value={newUserPassword}
                     onChange={(e) => setNewUserPassword(e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: '10px 14px',
-                      borderRadius: 6,
-                      border: '1.5px solid #cbd5e1',
-                      background: '#f8fafc',
-                      color: '#0c2340',
-                      fontSize: '0.85rem',
-                      boxSizing: 'border-box',
-                      outline: 'none',
-                    }}
+                    style={S.filterInput}
                   />
                 </div>
 
                 {userModalStatus && (
                   <div
                     style={{
-                      padding: '10px 12px',
-                      borderRadius: 6,
-                      background: userModalStatus.ok ? '#ecfdf5' : '#fef2f2',
-                      border: `1px solid ${userModalStatus.ok ? '#a7f3d0' : '#fecaca'}`,
-                      color: userModalStatus.ok ? '#065f46' : '#991b1b',
-                      fontSize: '0.78rem',
-                      fontWeight: 600,
+                      padding: '9px 12px',
+                      borderRadius: 2,
+                      background: '#fafafa',
+                      border: '1px solid #e4e4e7',
+                      borderLeft: `2px solid ${userModalStatus.ok ? '#09090b' : '#52525b'}`,
+                      color: '#09090b',
+                      fontSize: '0.76rem',
+                      fontWeight: 500,
                     }}
                   >
                     {userModalStatus.msg}
                   </div>
                 )}
 
-                <button
-                  type="submit"
-                  style={{
-                    marginTop: 8,
-                    padding: '12px',
-                    borderRadius: 6,
-                    border: 'none',
-                    background: '#0c2340',
-                    color: '#ffffff',
-                    fontWeight: 600,
-                    fontSize: '0.88rem',
-                    cursor: 'pointer',
-                  }}
-                >
-                  Registrar en Base de Datos
-                </button>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6, paddingTop: 12, borderTop: '1px solid #f4f4f5' }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowUserModal(false)}
+                    className="btn-secondary-hover"
+                    style={{
+                      height: 36,
+                      padding: '0 14px',
+                      borderRadius: 2,
+                      border: '1px solid #d4d4d8',
+                      background: '#ffffff',
+                      color: '#27272a',
+                      fontWeight: 600,
+                      fontSize: '0.76rem',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-primary-hover"
+                    style={{
+                      height: 36,
+                      padding: '0 16px',
+                      borderRadius: 2,
+                      border: '1px solid #09090b',
+                      background: '#09090b',
+                      color: '#ffffff',
+                      fontWeight: 600,
+                      fontSize: '0.76rem',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Registrar Usuario
+                  </button>
+                </div>
               </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ── VISOR DE EVIDENCIA FOTOGRÁFICA AMPLIADA ── */}
+      <AnimatePresence>
+        {previewPhoto && (
+          <div
+            onClick={() => setPreviewPhoto(null)}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(24, 24, 27, 0.56)',
+              backdropFilter: 'blur(2px)',
+              zIndex: 1400,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: 20,
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.98 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.98 }}
+              transition={{ duration: 0.14 }}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                maxWidth: '90vw',
+                maxHeight: '90vh',
+                background: '#ffffff',
+                border: '1px solid #e4e4e7',
+                borderRadius: 6,
+                overflow: 'hidden',
+                boxShadow: '0 24px 54px rgba(0,0,0,0.2)',
+                display: 'flex',
+                flexDirection: 'column',
+              }}
+            >
+              <div
+                style={{
+                  padding: '12px 16px',
+                  borderBottom: '1px solid #eaecf0',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: '0.58rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.11em' }}>
+                    ENSING · Evidencia Fotográfica
+                  </div>
+                  <div style={{ fontSize: '0.86rem', fontWeight: 700, color: '#18181b', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {previewPhoto.title}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  <a
+                    href={previewPhoto.src}
+                    download={`ENSING_evidencia_${Date.now()}.jpg`}
+                    className="btn-secondary-hover"
+                    style={{
+                      height: 30,
+                      padding: '0 10px',
+                      borderRadius: 4,
+                      border: '1px solid #d4d4d8',
+                      background: '#ffffff',
+                      color: '#18181b',
+                      fontSize: '0.72rem',
+                      fontWeight: 600,
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                    }}
+                  >
+                    <Download size={12} /> Descargar
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewPhoto(null)}
+                    aria-label="Cerrar"
+                    style={{
+                      width: 30,
+                      height: 30,
+                      borderRadius: 4,
+                      border: '1px solid #e4e4e7',
+                      background: '#ffffff',
+                      color: '#52525b',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+              <div style={{ background: '#f9fafb', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
+                <img
+                  src={previewPhoto.src}
+                  alt={previewPhoto.title}
+                  style={{ maxWidth: '84vw', maxHeight: '76vh', objectFit: 'contain', display: 'block', borderRadius: 4 }}
+                />
+              </div>
             </motion.div>
           </div>
         )}
@@ -2807,3 +2807,72 @@ export function AdminDashboard({ user, onLogout, onSwitchToFieldView }) {
     </div>
   );
 }
+
+const S = {
+  sidebarActionBtn: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    padding: '8px 18px',
+    border: 'none',
+    background: 'transparent',
+    color: '#3f3f46',
+    fontSize: '0.76rem',
+    fontWeight: 500,
+    cursor: 'pointer',
+    textAlign: 'left',
+  },
+  headerBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    height: 30,
+    padding: '0 10px',
+    borderRadius: 4,
+    border: '1px solid #e4e4e7',
+    background: '#ffffff',
+    color: '#18181b',
+    fontSize: '0.72rem',
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  card: {
+    background: '#ffffff',
+    border: '1px solid #eaecf0',
+    borderRadius: 6,
+    padding: '20px 22px',
+    marginBottom: 18,
+  },
+  th: {
+    padding: '10px 12px',
+    fontWeight: 700,
+    fontSize: '0.64rem',
+    textTransform: 'uppercase',
+    letterSpacing: '0.07em',
+  },
+  td: {
+    padding: '10px 12px',
+  },
+  filterInput: {
+    width: '100%',
+    height: 36,
+    padding: '0 11px',
+    borderRadius: 4,
+    border: '1px solid #d4d4d8',
+    background: '#ffffff',
+    color: '#18181b',
+    fontSize: '0.78rem',
+    boxSizing: 'border-box',
+    outline: 'none',
+  },
+  modalLabel: {
+    fontSize: '0.65rem',
+    fontWeight: 700,
+    textTransform: 'uppercase',
+    letterSpacing: '0.07em',
+    color: '#52525b',
+    display: 'block',
+    marginBottom: 5,
+  },
+};

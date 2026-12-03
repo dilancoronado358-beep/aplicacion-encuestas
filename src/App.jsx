@@ -1,148 +1,253 @@
-import React, { useState, useEffect, useRef, createContext, useContext } from 'react';
+import React, { useState, useEffect, useRef, createContext } from 'react';
 import {
-  ChevronRight, MapPin, User, CheckCircle2, Send, BarChart3,
-  ArrowLeft, Award, Settings, WifiOff, Users, TrendingUp,
-  Phone, Download, RefreshCw, Navigation, Zap, Calendar, Hash,
-  FileText, Check, AlertCircle, Home, FileSpreadsheet, Sparkles, Trophy
+  ChevronRight, User, CheckCircle2, Send,
+  ArrowLeft, Settings, WifiOff, Download, RefreshCw,
+  Navigation, Zap, FileText, Check,
+  ClipboardList, Tag, MapPin, Crosshair, AlertTriangle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 import {
-  PARROQUIAS,
-  OPCIONES_VOTO_ROBLES,
-  PROBLEMAS_COMUNES,
-  OPCIONES_APOYO,
-  OPCIONES_REGRESAR,
-  PROBLEMAS_MUNICIPALES_PRIORITARIOS,
+  BRAND,
   TOTAL_STEPS,
-  BLANK,
-  LIGHT,
-  DARK,
-  getLocalDatetimeString
+  createBlankCapture,
+  ENSING_THEME,
+  getLocalDatetimeString,
+  getStatusOptions,
+  getStatusConfig,
 } from './constants';
-import { Confetti, StepDots } from './components/UI';
+import { StepDots, StarRating } from './components/UI';
 import { AuthScreen } from './components/AuthScreen';
-import { SetupScreen } from './components/SetupScreen';
 import { AdminPanel } from './components/AdminPanel';
 import { AdminDashboard } from './components/AdminDashboard';
+import { LocationPickerModal } from './components/LocationPickerModal';
+import { PhotoCaptureField } from './components/PhotoCaptureField';
+import { notify } from './components/NotifyProvider';
+import { isPhotoValue } from './services/photoUtils';
 import {
   uploadSurvey,
   uploadSurveysBatch,
-  calculateResultadoVoto,
   sendEncuestadorHeartbeat,
-  fetchCloudSurveys
+  fetchCloudSurveys,
+  fetchFormConfigCloud,
+  getCachedFormConfig,
 } from './services/supabase';
-import { findManzanaByCoords } from './services/geoUtils';
+import {
+  shouldAcceptPosition,
+  acquireHighAccuracyGPS,
+  calibrateGPSDetailed,
+  getAccuracyQuality,
+  isValidCoord,
+} from './services/gpsEngine';
+import { findZoneByCoords } from './services/geoUtils';
 
-const ThemeCtx = createContext(LIGHT);
-const useT = () => useContext(ThemeCtx);
+const ThemeCtx = createContext(ENSING_THEME);
 
 const todayKey = () => new Date().toISOString().slice(0, 10);
-const countToday = (list) => list.filter((s) => s.ts?.startsWith(todayKey())).length;
+const countToday = (list) => list.filter((s) => (s.ts || s.created_at)?.startsWith(todayKey())).length;
 
-/* ════════════════════════════════════════════════════════════════════
-   ANIMATION VARIANTS
-════════════════════════════════════════════════════════════════════ */
 const pageVar = {
-  hidden: { opacity: 0, x: 38, scale: 0.97 },
-  visible: { opacity: 1, x: 0, scale: 1, transition: { duration: 0.34, ease: [0.22, 1, 0.36, 1] } },
-  exit: { opacity: 0, x: -38, scale: 0.97, transition: { duration: 0.24, ease: 'easeIn' } },
+  hidden: { opacity: 0, x: 24 },
+  visible: { opacity: 1, x: 0, transition: { duration: 0.24, ease: [0.22, 1, 0.36, 1] } },
+  exit: { opacity: 0, x: -24, transition: { duration: 0.18, ease: 'easeIn' } },
 };
-const fadeUp = {
-  hidden: { opacity: 0, y: 20 },
-  visible: (i = 0) => ({ opacity: 1, y: 0, transition: { delay: i * 0.09, duration: 0.44, ease: [0.22, 1, 0.36, 1] } }),
-};
-const stagger = { hidden: {}, visible: { transition: { staggerChildren: 0.05, delayChildren: 0.03 } } };
-const itemV = { hidden: { opacity: 0, y: 12, scale: 0.97 }, visible: { opacity: 1, y: 0, scale: 1, transition: { duration: 0.28, ease: [0.22, 1, 0.36, 1] } } };
 
-/* ════════════════════════════════════════════════════════════════════
-   MAIN APP COMPONENT
-════════════════════════════════════════════════════════════════════ */
+const formatAnswerValue = (val) => {
+  if (Array.isArray(val)) return val.join(', ');
+  if (val === null || val === undefined || val === '') return '';
+  const str = String(val);
+  if (str.startsWith('data:image/')) return 'Fotografía adjunta';
+  return str;
+};
+
 export default function App() {
   const [step, setStep] = useState(0);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [surveys, setSurveys] = useState([]);
+  const [formConfig, setFormConfig] = useState(() => getCachedFormConfig());
+  const [syncingForm, setSyncingForm] = useState(false);
 
-  // Todos los datos de encuestas provienen 100% de Supabase
+  const [config, setConfig] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('ensing_session') || localStorage.getItem('campaign_config') || 'null');
+    } catch {
+      return null;
+    }
+  });
+  const [formData, setFormData] = useState(() => createBlankCapture());
+  const [lastSavedRecord, setLastSavedRecord] = useState(null);
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [adminInFieldMode, setAdminInFieldMode] = useState(false);
+
+  const [geoPermission, setGeoPermission] = useState('prompt');
+  const [geoError, setGeoError] = useState(null);
+  const [liveTrackingActive, setLiveTrackingActive] = useState(false);
+  const [showLocationPrompt, setShowLocationPrompt] = useState(false);
+  const [showLocationPicker, setShowLocationPicker] = useState(false);
+  const [calibratingGPS, setCalibratingGPS] = useState(false);
+  const [userCoords, setUserCoords] = useState(null);
+  const userCoordsRef = useRef(null);
+  const hasSentInitialFixRef = useRef(false);
+
+  const t = ENSING_THEME;
+  const activeQuestions = (formConfig?.questions || []).filter((q) => q.active !== false);
+  const statusOptions = getStatusOptions(formConfig);
+  const statusConfig = getStatusConfig(formConfig);
+  const visibleStatusIds = new Set(statusOptions.map((o) => o.id));
+
+  const refreshFormSchema = async () => {
+    setSyncingForm(true);
+    const cloudSchema = await fetchFormConfigCloud();
+    if (cloudSchema) {
+      setFormConfig(cloudSchema);
+    }
+    setSyncingForm(false);
+  };
+
   useEffect(() => {
-    localStorage.removeItem('pending_surveys');
-    localStorage.removeItem('survey_records');
-    localStorage.removeItem('encuestas_offline');
-
     fetchCloudSurveys().then((list) => {
       if (Array.isArray(list)) {
         setSurveys(list);
       }
     });
+    refreshFormSchema();
   }, []);
-  const [config, setConfig] = useState(() => JSON.parse(localStorage.getItem('campaign_config') || 'null'));
-  const [darkMode, setDarkMode] = useState(() => localStorage.getItem('dark_mode') === 'true');
-  const [formData, setFormData] = useState(() => ({
-    ...BLANK,
-    fecha: getLocalDatetimeString(),
-  }));
-  const [showAdmin, setShowAdmin] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [adminInFieldMode, setAdminInFieldMode] = useState(false);
 
-  // Estados para rastreo GPS en tiempo real y solicitud de permisos
-  const [geoPermission, setGeoPermission] = useState('prompt'); // 'prompt' | 'granted' | 'denied'
-  const [geoError, setGeoError] = useState(null);
-  const [liveTrackingActive, setLiveTrackingActive] = useState(false);
-  const [showLocationPrompt, setShowLocationPrompt] = useState(false);
-  const [userCoords, setUserCoords] = useState(null);
-  const userCoordsRef = React.useRef(null);
-
-  const t = darkMode ? DARK : LIGHT;
-
-  // Solicitar permiso de geolocalización al encuestador
-  // Auto-detección inteligente del código de manzana CPV por coordenadas GPS
-  const autoDetectManzana = (lat, lng) => {
+  const autoDetectZone = (lat, lng) => {
     if (!lat || !lng) return null;
-    const match = findManzanaByCoords(lat, lng);
-    return match?.manzana || null;
+    const match = findZoneByCoords(lat, lng);
+    return match?.zona || null;
   };
 
-  const requestLocationPermission = () => {
+  const applyAcceptedCoords = (candidate, { forceHeartbeat = false } = {}) => {
+    if (!candidate || !isValidCoord(candidate.lat, candidate.lng)) return false;
+    const prev = userCoordsRef.current;
+    if (!forceHeartbeat && !shouldAcceptPosition(prev, candidate)) {
+      return false;
+    }
+
+    const improvedSignificantly =
+      !hasSentInitialFixRef.current ||
+      !prev ||
+      candidate.source === 'manual_pin' ||
+      (prev.accuracy && candidate.accuracy < prev.accuracy * 0.72);
+
+    setUserCoords(candidate);
+    userCoordsRef.current = candidate;
+
+    const detectedZone = autoDetectZone(candidate.lat, candidate.lng);
+    if (detectedZone) {
+      setFormData((p) => (!p.zona ? { ...p, zona: detectedZone } : p));
+    }
+
+    if (config?.email) {
+      hasSentInitialFixRef.current = true;
+      sendEncuestadorHeartbeat(
+        config.email,
+        config.name,
+        candidate.lat,
+        candidate.lng,
+        candidate.accuracy,
+        { force: forceHeartbeat || improvedSignificantly }
+      );
+    }
+    return true;
+  };
+
+  const requestLocationPermission = async ({ showFeedback = false } = {}) => {
     if (!navigator.geolocation) {
-      setGeoError('Tu dispositivo o navegador no soporta geolocalización GPS.');
+      setGeoError('Su dispositivo o navegador no soporta geolocalización GPS.');
+      if (showFeedback) {
+        notify.error('Geolocalización no soportada', 'Este navegador no dispone de acceso a GPS.', { category: 'GEOLOCALIZACIÓN' });
+      }
       return;
     }
 
     setGeoError(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const { latitude, longitude, accuracy } = pos.coords;
-        const coordsObj = { lat: latitude, lng: longitude, accuracy };
-        setUserCoords(coordsObj);
-        userCoordsRef.current = coordsObj;
-        setGeoPermission('granted');
-        setLiveTrackingActive(true);
-        setShowLocationPrompt(false);
-        const detectedManzana = autoDetectManzana(latitude, longitude);
-        if (detectedManzana) {
-          setFormData((prev) => (!prev.manzana ? { ...prev, manzana: detectedManzana } : prev));
-        }
-        if (config?.email) {
-          sendEncuestadorHeartbeat(config.email, config.name, latitude, longitude, accuracy);
-        }
-      },
-      (err) => {
-        console.warn('Error al solicitar permiso de ubicación:', err);
-        if (err.code === 1) {
-          setGeoPermission('denied');
-          setGeoError('Permiso de ubicación denegado. Permite el GPS en tu navegador para que el Centro de Mando pueda identificarte.');
+    setCalibratingGPS(true);
+    const res = await calibrateGPSDetailed({
+      targetAccuracyMeters: 18,
+      maxWaitMs: 5500,
+      existingCoords: userCoordsRef.current,
+      ignoreExisting: showFeedback,
+    });
+    setCalibratingGPS(false);
+
+    if (res.coords && isValidCoord(res.coords.lat, res.coords.lng)) {
+      setGeoPermission('granted');
+      setLiveTrackingActive(true);
+      setShowLocationPrompt(false);
+      applyAcceptedCoords(res.coords, { forceHeartbeat: true });
+
+      if (showFeedback) {
+        if (res.reusedExisting) {
+          notify.info(
+            'Ubicación actual mantenida',
+            'No llegó una lectura más precisa. Puede utilizar "Ajustar en Mapa" para fijar el punto exacto.',
+            { category: 'GEOLOCALIZACIÓN' }
+          );
+        } else if (res.fallbackUsed) {
+          notify.info(
+            'Ubicación calibrada por red',
+            `Precisión aproximada: ±${Math.round(res.coords.accuracy)} m. Para mayor exactitud use "Ajustar en Mapa".`,
+            { category: 'GEOLOCALIZACIÓN' }
+          );
         } else {
-          setGeoError('No se pudo obtener señal satelital en este momento.');
+          notify.success(
+            'GPS calibrado correctamente',
+            `Precisión satelital registrada: ±${Math.round(res.coords.accuracy)} m.`,
+            { category: 'GEOLOCALIZACIÓN' }
+          );
         }
+      }
+    } else if (res.errorCode === 1) {
+      setGeoPermission('denied');
+      setGeoError('Permiso de ubicación denegado. Habilite el GPS en el navegador o ubique el punto manualmente en el mapa.');
+      if (showFeedback) {
+        notify.warning(
+          'Permiso de ubicación denegado',
+          'Habilite el acceso a ubicación en el navegador o utilice "Ajustar en Mapa".',
+          { category: 'GEOLOCALIZACIÓN' }
+        );
+      }
+    } else {
+      setGeoError('El dispositivo no devolvió coordenadas GPS activas. Puede utilizar "Ajustar en Mapa".');
+      if (showFeedback) {
+        notify.warning(
+          'Señal GPS no disponible',
+          'No se obtuvo respuesta del sensor de ubicación. Puede marcar su posición exacta en "Ajustar en Mapa".',
+          { category: 'GEOLOCALIZACIÓN' }
+        );
+      }
+    }
+  };
+
+  const handleManualCoordsConfirm = (manualCoords) => {
+    setShowLocationPicker(false);
+    setLiveTrackingActive(true);
+    setShowLocationPrompt(false);
+    applyAcceptedCoords(
+      {
+        ...manualCoords,
+        source: manualCoords.source || 'manual_pin',
+        accuracy: manualCoords.accuracy || 1,
+        timestamp: Date.now(),
       },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 30000 }
+      { forceHeartbeat: true }
+    );
+    notify.success(
+      'Ubicación exacta confirmada',
+      `Coordenadas fijadas en ${Number(manualCoords.lat).toFixed(5)}, ${Number(manualCoords.lng).toFixed(5)}.`,
+      { category: 'GEOLOCALIZACIÓN' }
     );
   };
 
-  // Comprobar estado de permisos de geolocalización al iniciar sesión
   useEffect(() => {
-    if (!config || !config.loggedIn) return;
+    if (!config || !config.loggedIn) {
+      hasSentInitialFixRef.current = false;
+      return;
+    }
     if (!navigator.geolocation) return;
 
     if (navigator.permissions && navigator.permissions.query) {
@@ -150,8 +255,8 @@ export default function App() {
         setGeoPermission(status.state);
         if (status.state === 'granted') {
           setLiveTrackingActive(true);
+          requestLocationPermission();
         } else {
-          // Mostrar modal pidiendo permiso si aún no ha sido concedido
           setShowLocationPrompt(true);
         }
         status.onchange = () => {
@@ -159,6 +264,7 @@ export default function App() {
           if (status.state === 'granted') {
             setLiveTrackingActive(true);
             setShowLocationPrompt(false);
+            requestLocationPermission();
           }
         };
       }).catch(() => {
@@ -167,52 +273,38 @@ export default function App() {
     } else {
       setShowLocationPrompt(true);
     }
-  }, [config?.loggedIn]);
+  }, [config?.loggedIn, config?.email]);
 
-  // Transmisión continua en tiempo real (watchPosition optimizado sin ciclos de re-renderizado)
   useEffect(() => {
     if (!liveTrackingActive || !config?.loggedIn || !navigator.geolocation) return;
 
-    let lastSent = 0;
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        const { latitude, longitude, accuracy } = pos.coords;
-        const coordsObj = { lat: latitude, lng: longitude, accuracy };
-        setUserCoords(coordsObj);
-        userCoordsRef.current = coordsObj;
-
-        const detectedManzana = autoDetectManzana(latitude, longitude);
-        if (detectedManzana) {
-          setFormData((prev) => (!prev.manzana ? { ...prev, manzana: detectedManzana } : prev));
-        }
-        const now = Date.now();
-        if (config?.email && now - lastSent > 15000) {
-          lastSent = now;
-          sendEncuestadorHeartbeat(config.email, config.name, latitude, longitude, accuracy);
-        }
+        const candidate = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy || 100,
+          source: 'gnss',
+          timestamp: Date.now(),
+        };
+        applyAcceptedCoords(candidate);
       },
-      (err) => {
-        // Silencioso para evitar recarga de advertencias
-      },
-      { enableHighAccuracy: false, maximumAge: 30000, timeout: 12000 }
+      () => { },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
     );
 
     const intervalId = setInterval(() => {
       const cur = userCoordsRef.current;
-      if (cur && config?.email) {
+      if (cur && isValidCoord(cur.lat, cur.lng) && config?.email) {
         sendEncuestadorHeartbeat(config.email, config.name, cur.lat, cur.lng, cur.accuracy);
       }
-    }, 15000);
+    }, 12000);
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
       clearInterval(intervalId);
     };
   }, [liveTrackingActive, config?.loggedIn, config?.email, config?.name]);
-
-  useEffect(() => {
-    document.body.classList.toggle('dark-mode', darkMode);
-  }, [darkMode]);
 
   useEffect(() => {
     const on = () => setIsOnline(true);
@@ -225,22 +317,12 @@ export default function App() {
     };
   }, []);
 
-  const persistSurveys = (list) => {
-    setSurveys(list);
-  };
-
   const persistConfig = (cfg) => {
-    localStorage.setItem('campaign_config', JSON.stringify(cfg));
+    localStorage.setItem('ensing_session', JSON.stringify(cfg));
+    localStorage.removeItem('campaign_config');
     setConfig(cfg);
   };
 
-  const toggleDark = () => {
-    const n = !darkMode;
-    setDarkMode(n);
-    localStorage.setItem('dark_mode', n);
-  };
-
-  // Sincronización en lote con Supabase (exclusivo para cuando se recupera conexión a internet)
   const isSyncingRef = useRef(false);
   const syncPending = async () => {
     if (isSyncingRef.current) return;
@@ -248,10 +330,9 @@ export default function App() {
     if (!pending.length) return;
     isSyncingRef.current = true;
     try {
-      const isSuccess = await uploadSurveysBatch(pending);
+      const isSuccess = await uploadSurveysBatch(pending, formConfig);
       if (isSuccess) {
-        const updated = surveys.map((s) => ({ ...s, uploaded: true, _isUploading: false }));
-        persistSurveys(updated);
+        setSurveys((prev) => prev.map((s) => ({ ...s, uploaded: true, _isUploading: false })));
       }
     } finally {
       isSyncingRef.current = false;
@@ -259,283 +340,187 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (isOnline) {
-      syncPending();
-    }
+    if (isOnline) syncPending();
   }, [isOnline]);
 
-  // Alternar selección de problemas del sector
-  const toggleProblem = (prob) => {
-    setFormData((prev) => {
-      const current = Array.isArray(prev.problemas) ? prev.problemas : [];
-      if (current.includes(prob)) {
-        return { ...prev, problemas: current.filter((p) => p !== prob) };
-      } else {
-        return { ...prev, problemas: [...current, prob] };
-      }
-    });
-  };
-
-  // Manejo de la pregunta 1: ¿Contamos con su apoyo? (independiente)
-  const handleSelectApoyo = (apoyoId) => {
-    setFormData((f) => ({
-      ...f,
-      apoyo_robles: apoyoId,
-    }));
-  };
-
-  // Manejo de la pregunta 2: ¿Podemos regresar? (independiente)
-  const handleSelectRegresar = (regresarId) => {
-    setFormData((f) => ({
-      ...f,
-      podemos_regresar: regresarId,
-    }));
-  };
-
-  // Manejo de la pregunta 3: Evaluación y semaforización oficial (independiente)
-  const handleSelectSemaforo = (semaforoId) => {
-    setFormData((f) => ({
-      ...f,
-      votaria_robles: semaforoId,
-    }));
-  };
-
-  // Captura GPS en tiempo real ultra-rápida (inmediata si ya está disponible en memoria)
   const getAccurateGPS = async () => {
-    const cur = userCoordsRef.current || userCoords;
-    if (cur && cur.lat && cur.lng) {
+    const best = await acquireHighAccuracyGPS({
+      targetAccuracyMeters: 18,
+      maxWaitMs: 5500,
+      existingCoords: userCoordsRef.current || userCoords,
+    });
+    if (best && isValidCoord(best.lat, best.lng)) {
+      applyAcceptedCoords(best, { forceHeartbeat: true });
       return {
-        lat: Number(cur.lat).toFixed(6),
-        lng: Number(cur.lng).toFixed(6),
-        accuracy: cur.accuracy || 10
+        lat: Number(best.lat).toFixed(6),
+        lng: Number(best.lng).toFixed(6),
+        accuracy: Math.round(Number(best.accuracy || 10)),
+        source: best.source || 'gnss',
       };
     }
-    if (navigator.geolocation) {
-      try {
-        const pos = await new Promise((resolve) => {
-          const timeoutId = setTimeout(() => resolve(null), 1200);
-          navigator.geolocation.getCurrentPosition(
-            (p) => {
-              clearTimeout(timeoutId);
-              resolve({
-                lat: Number(p.coords.latitude).toFixed(6),
-                lng: Number(p.coords.longitude).toFixed(6),
-                accuracy: p.coords.accuracy
-              });
-            },
-            () => {
-              clearTimeout(timeoutId);
-              resolve(null);
-            },
-            { enableHighAccuracy: false, timeout: 1200, maximumAge: 30000 }
-          );
-        });
-        if (pos) return pos;
-      } catch (e) {
-        console.warn('GPS directo:', e);
-      }
-    }
-    return { lat: '0.593600', lng: '-77.830600', accuracy: 50 };
+    return { lat: '', lng: '', accuracy: null, source: 'none' };
   };
 
-  const saveToLocal = async () => {
-    if (saving) return;
-    setSaving(true);
+  const setField = (k, v) => setFormData((prev) => ({ ...prev, [k]: v }));
 
-    try {
-      if (navigator.vibrate) {
-        try { navigator.vibrate([80, 40, 140]); } catch (e) {}
-      }
-
-      const coords = await getAccurateGPS();
-
-      const finalParroquia = formData.parroquia === 'Otra (Especificar)'
-        ? formData.parroquiaInput?.trim() || 'Otra'
-        : (formData.parroquia || 'San Gabriel (Centro)');
-
-      let resultado = formData.votaria_robles;
-      if (!resultado) {
-        if (formData.apoyo_robles === 'si') resultado = 'voto_seguro';
-        else if (formData.apoyo_robles === 'no') resultado = 'no_vota';
-        else if (formData.apoyo_robles === 'tal_vez') resultado = 'indeciso';
-        else if (formData.podemos_regresar === 'si') resultado = 'voto_seguro';
-        else if (formData.podemos_regresar === 'no') resultado = 'no_vota';
-        else resultado = 'indeciso';
-      }
-      const tipoVisita = (resultado === 'nadie_en_casa' || resultado === 'no_trabajable') ? resultado : 'efectiva';
-      const nombreAsignado = formData.nombre?.trim() || (formData.manzana ? `Mz. ${formData.manzana}` : 'Vivienda');
-
-      let timestamp;
-      try {
-        timestamp = formData.fecha ? new Date(formData.fecha).toISOString() : new Date().toISOString();
-      } catch (e) {
-        timestamp = new Date().toISOString();
-      }
-
-      const newSurvey = {
-        ...formData,
-        nombre: nombreAsignado,
-        tipo_visita: tipoVisita,
-        resultado_voto: resultado,
-        candidato: resultado === 'voto_seguro' ? 'Dr. Fabián Robles' : (resultado === 'no_vota' ? 'Otro / Rechazo' : (resultado === 'indeciso' ? 'Indeciso' : 'N/A')),
-        parroquia: finalParroquia,
-        encuestador_id: null,
-        encuestador: config?.name || '',
-        ...(coords || {}),
-        ts: timestamp,
-        uploaded: false,
-        _isUploading: true,
-      };
-      delete newSurvey.parroquiaInput;
-
-      // 1. Guardado optimista instantáneo en memoria para fluidez total (< 50ms)
-      setSurveys((prev) => [newSurvey, ...prev]);
-
-      // 2. Transición inmediata al paso 3 (Éxito) sin congelar la app
-      setStep(3);
-
-      // 3. Sincronización transparente en segundo plano con Supabase
-      uploadSurvey(newSurvey).then((isSuccess) => {
-        setSurveys((prev) =>
-          prev.map((s) => (s.ts === newSurvey.ts ? { ...s, uploaded: !!isSuccess, _isUploading: false } : s))
-        );
-      }).catch((errUpload) => {
-        console.warn('Subida en background pendiente:', errUpload);
-        setSurveys((prev) =>
-          prev.map((s) => (s.ts === newSurvey.ts ? { ...s, _isUploading: false } : s))
-        );
-      });
-
-    } catch (err) {
-      console.error('Error en saveToLocal:', err);
-      setStep(3);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Guardado de incidencia directo desde adentro de la encuesta (Paso 1) con ubicación exacta
-  const saveIncidentFromStep1 = async (tipo) => {
-    if (saving) return;
-    setSaving(true);
-
-    try {
-      if (navigator.vibrate) {
-        try { navigator.vibrate([60, 30, 90]); } catch (e) {}
-      }
-
-      const coords = await getAccurateGPS();
-
-      let detectedManzana = formData.manzana?.trim();
-      if (!detectedManzana && coords) {
-        detectedManzana = autoDetectManzana(coords.lat, coords.lng) || '';
-      }
-
-      const assignedName = formData.numero_medidor_casa?.trim()
-        ? `Casa / Medidor: ${formData.numero_medidor_casa.trim()}`
-        : (detectedManzana ? `Mz. ${detectedManzana}` : (tipo === 'nadie_en_casa' ? 'Nadie en domicilio' : 'Zona no trabajable'));
-
-      let timestamp;
-      try {
-        timestamp = formData.fecha ? new Date(formData.fecha).toISOString() : new Date().toISOString();
-      } catch (e) {
-        timestamp = new Date().toISOString();
-      }
-
-      const incidentRecord = {
-        ...formData,
-        nombre: assignedName,
-        manzana: detectedManzana || 'En territorio',
-        numero_medidor_casa: formData.numero_medidor_casa || 'S/N',
-        descripcion_casa: formData.descripcion_casa || (tipo === 'nadie_en_casa' ? 'No se obtuvo respuesta en la vivienda' : 'Predio o zona sin viviendas habitadas'),
-        problemas: [],
-        votaria_robles: tipo,
-        tipo_visita: tipo,
-        resultado_voto: tipo,
-        candidato: tipo === 'nadie_en_casa' ? 'Nadie en domicilio' : 'Zona no trabajable',
-        encuestador: config?.name || 'Encuestador',
-        parroquia: formData.parroquia || 'San Gabriel (Centro)',
-        ...(coords || {}),
-        ts: timestamp,
-        uploaded: false,
-        _isUploading: true,
-      };
-      delete incidentRecord.parroquiaInput;
-
-      // 1. Guardado optimista instantáneo
-      setSurveys((prev) => [incidentRecord, ...prev]);
-
-      // 2. Transición inmediata al paso 3
-      setStep(3);
-
-      // 3. Sincronización en segundo plano con Supabase
-      uploadSurvey(incidentRecord).then((isSuccess) => {
-        setSurveys((prev) =>
-          prev.map((s) => (s.ts === incidentRecord.ts ? { ...s, uploaded: !!isSuccess, _isUploading: false } : s))
-        );
-      }).catch((errUpload) => {
-        console.warn('Subida en background incidencia pendiente:', errUpload);
-        setSurveys((prev) =>
-          prev.map((s) => (s.ts === incidentRecord.ts ? { ...s, _isUploading: false } : s))
-        );
-      });
-
-    } catch (err) {
-      console.error('Error en saveIncidentFromStep1:', err);
-      setStep(3);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleStartSurvey = () => {
-    let autoManzana = formData.manzana;
-    if (!autoManzana && userCoords) {
-      autoManzana = autoDetectManzana(userCoords.lat, userCoords.lng);
-    }
+  const setAnswer = (questionId, value) => {
     setFormData((prev) => ({
       ...prev,
-      fecha: getLocalDatetimeString(),
-      manzana: autoManzana || prev.manzana || '',
+      answers: { ...(prev.answers || {}), [questionId]: value },
     }));
+  };
+
+  const toggleMultiOption = (question, option) => {
+    setFormData((prev) => {
+      const current = Array.isArray(prev.answers?.[question.id]) ? [...prev.answers[question.id]] : [];
+      if (current.includes(option)) {
+        return { ...prev, answers: { ...(prev.answers || {}), [question.id]: current.filter((x) => x !== option) } };
+      }
+      if (question.maxSelect && current.length >= question.maxSelect) return prev;
+      return { ...prev, answers: { ...(prev.answers || {}), [question.id]: [...current, option] } };
+    });
+  };
+
+  const missingRequiredQuestions = activeQuestions.filter((q) => {
+    if (!q.required) return false;
+    const val = formData.answers?.[q.id];
+    if (Array.isArray(val)) return val.length === 0;
+    return val === undefined || val === null || String(val).trim() === '';
+  });
+
+  const canContinueStep1 = missingRequiredQuestions.length === 0;
+
+  const buildQuestionLabelsMap = () => {
+    const map = {};
+    activeQuestions.forEach((q) => { map[q.id] = q.label; });
+    return map;
+  };
+
+  const inferPointReference = () => {
+    if (formData.referencia?.trim()) return formData.referencia.trim();
+    const firstTextQ = activeQuestions.find((q) => q.type === 'text' && formData.answers?.[q.id]?.trim());
+    if (firstTextQ) return String(formData.answers[firstTextQ.id]).trim();
+    if (formData.zona?.trim()) return `Punto · ${formData.zona.trim()}`;
+    return `Punto #${surveys.length + 1}`;
+  };
+
+  const submitCapture = async (forcedStatus = null) => {
+    if (saving) return;
+    setSaving(true);
+
+    try {
+      if (navigator.vibrate) {
+        try { navigator.vibrate([50, 30, 80]); } catch { }
+      }
+
+      const coords = await getAccurateGPS();
+      const statusKey = forcedStatus || formData.status || 'seguimiento';
+      const detectedZone = formData.zona?.trim() || (coords.lat && coords.lng ? autoDetectZone(coords.lat, coords.lng) || '' : '');
+
+      let timestamp;
+      try {
+        timestamp = formData.fecha ? new Date(formData.fecha).toISOString() : new Date().toISOString();
+      } catch {
+        timestamp = new Date().toISOString();
+      }
+
+      const refLabel = forcedStatus
+        ? (formData.referencia?.trim() || statusConfig[statusKey]?.label || 'Incidencia en Campo')
+        : inferPointReference();
+
+      const newRecord = {
+        id: `local_${Date.now()}`,
+        project_name: formConfig?.projectName || 'ENSING',
+        referencia: refLabel,
+        nombre: refLabel,
+        zona: detectedZone,
+        status: statusKey,
+        resultado_voto: statusKey,
+        tipo_visita: statusKey === 'ausente' || statusKey === 'no_aplica' ? statusKey : 'efectiva',
+        answers: forcedStatus ? {} : { ...(formData.answers || {}) },
+        question_labels: buildQuestionLabelsMap(),
+        photo_url: formData.photo_url || '',
+        observaciones: formData.observaciones?.trim() || '',
+        encuestador: config?.name || 'Operador ENSING',
+        lat: coords.lat ? parseFloat(coords.lat) : null,
+        lng: coords.lng ? parseFloat(coords.lng) : null,
+        gps_accuracy: coords.accuracy,
+        gps_source: coords.source || 'gnss',
+        hasCoords: Boolean(coords.lat && coords.lng),
+        ts: timestamp,
+        uploaded: false,
+        _isUploading: true,
+      };
+
+      setLastSavedRecord(newRecord);
+      setSurveys((prev) => [newRecord, ...prev]);
+      setStep(3);
+
+      uploadSurvey(newRecord, formConfig)
+        .then((ok) => {
+          setSurveys((prev) =>
+            prev.map((s) => (s.ts === newRecord.ts ? { ...s, uploaded: !!ok, _isUploading: false } : s))
+          );
+        })
+        .catch(() => {
+          setSurveys((prev) =>
+            prev.map((s) => (s.ts === newRecord.ts ? { ...s, _isUploading: false } : s))
+          );
+        });
+    } catch (err) {
+      console.error('Error guardando registro:', err);
+      setStep(3);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleStartCapture = async () => {
+    refreshFormSchema();
+    const detectedZone = userCoords ? autoDetectZone(userCoords.lat, userCoords.lng) || '' : '';
+    setFormData({
+      ...createBlankCapture(),
+      zona: detectedZone,
+    });
     setStep(1);
   };
 
-  const nextSurvey = () => {
-    let autoManzana = '';
-    if (userCoords) {
-      autoManzana = autoDetectManzana(userCoords.lat, userCoords.lng) || '';
-    }
-    setFormData({
-      ...BLANK,
-      fecha: getLocalDatetimeString(),
-      manzana: autoManzana,
-    });
-    setStep(1);
-  };
   const goHome = () => {
-    setFormData({
-      ...BLANK,
-      fecha: getLocalDatetimeString(),
-    });
+    setFormData(createBlankCapture());
     setStep(0);
   };
-  const setField = (k, v) => setFormData((f) => ({ ...f, [k]: v }));
-  const handleNext = () => setStep((s) => s + 1);
-  const handleBack = () => setStep((s) => s - 1);
 
-  // Exportar datos a CSV compatible con Excel
-  const exportData = () => {
+  const exportDataCSV = () => {
     if (!surveys.length) {
-      alert('No hay encuestas guardadas en este dispositivo.');
+      notify.info('Sin registros para exportar', 'Aún no existen capturas registradas para generar el archivo CSV.', { category: 'EXPORTACIÓN' });
       return;
     }
-    const hs = Array.from(new Set(surveys.flatMap((r) => Object.keys(r))));
-    const csv = [hs.join(','), ...surveys.map((r) => hs.map((h) => JSON.stringify(r[h] ?? '')).join(','))].join('\n');
+    const qCols = activeQuestions.map((q) => q.label);
+    const headers = ['Fecha', 'Operador', 'Estado', 'Referencia', 'Zona', 'Latitud', 'Longitud', ...qCols, 'Evidencia Fotográfica', 'Observaciones'];
+    const rows = surveys.map((r) => {
+      const stLabel = statusConfig[r.status || r.resultado_voto]?.label || r.status || '';
+      const qVals = activeQuestions.map((q) => formatAnswerValue(r.answers?.[q.id]));
+      const photoTxt = r.photo_url
+        ? (r.photo_url.startsWith('data:image/') ? 'Fotografía adjunta' : r.photo_url)
+        : '';
+      return [
+        r.ts || r.created_at || '',
+        r.encuestador || '',
+        stLabel,
+        r.referencia || r.nombre || '',
+        r.zona || '',
+        r.lat ?? '',
+        r.lng ?? '',
+        ...qVals,
+        photoTxt,
+        r.observaciones || '',
+      ];
+    });
+    const csv = [headers, ...rows].map((row) => row.map((v) => JSON.stringify(v ?? '')).join(',')).join('\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `encuestas_sondeo_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `ENSING_datos_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -546,804 +531,854 @@ export default function App() {
   const pctGoal = config ? Math.min(100, Math.round((todayCt / (config.goal || 20)) * 100)) : 0;
   const isInSurvey = step > 0 && step < 3;
 
-  const selectedPriorities = Array.isArray(formData.problemas_prioritarios)
-    ? formData.problemas_prioritarios
-    : (formData.problema_prioritario ? [formData.problema_prioritario] : []);
-
-  const togglePriorityProblem = (prob) => {
-    setFormData((prev) => {
-      const current = Array.isArray(prev.problemas_prioritarios)
-        ? [...prev.problemas_prioritarios]
-        : (prev.problema_prioritario ? [prev.problema_prioritario] : []);
-
-      if (current.includes(prob)) {
-        const next = current.filter((p) => p !== prob);
-        return {
-          ...prev,
-          problemas_prioritarios: next,
-          problema_prioritario: next.join(' | '),
-          problemas: next,
-        };
-      } else {
-        if (current.length >= 3) {
-          alert('Puede seleccionar un máximo de 3 prioridades.');
-          return prev;
-        }
-        const next = [...current, prob];
-        return {
-          ...prev,
-          problemas_prioritarios: next,
-          problema_prioritario: next.join(' | '),
-          problemas: next,
-        };
-      }
-    });
-  };
-
-  const canSaveStep1 = !!formData.manzana?.trim() && selectedPriorities.length >= 1 && selectedPriorities.length <= 3;
-  const canSaveStep2 = !saving && formData.votaria_robles;
-
-  /* ── Login / Auth Screen ──────────────────────────────────────── */
   if (!config || !config.loggedIn) {
     return (
       <ThemeCtx.Provider value={t}>
-        <div style={{ ...S.app, background: t.bgApp }}>
-          <AuthScreen onLogin={(cfg) => persistConfig(cfg)} theme={t} />
+        <div style={{ ...S.app, background: '#ffffff' }}>
+          <AuthScreen onLogin={(cfg) => persistConfig(cfg)} />
         </div>
       </ThemeCtx.Provider>
     );
   }
 
-  /* ── Centro de Mando del Administrador (Mapa en Tiempo Real) ── */
   if (config?.rol === 'admin' && !adminInFieldMode) {
     return (
       <AdminDashboard
         user={config}
+        formConfig={formConfig}
+        onFormConfigChange={(updated) => setFormConfig(updated)}
         onLogout={() => {
           persistConfig({ ...config, loggedIn: false });
           setAdminInFieldMode(false);
         }}
-        onSwitchToFieldView={() => setAdminInFieldMode(true)}
-        theme={t}
+        onSwitchToFieldView={() => {
+          setAdminInFieldMode(true);
+          setStep(0);
+        }}
       />
     );
   }
 
-  /* ── Render steps ─────────────────────────────────────────────── */
+  const renderDynamicQuestion = (q, index) => {
+    const val = formData.answers?.[q.id];
+
+    return (
+      <div
+        key={q.id}
+        style={{
+          background: '#ffffff',
+          border: '1px solid #e4e4e7',
+          borderRadius: 2,
+          padding: '13px 14px',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, marginBottom: 9 }}>
+          <label style={{ fontSize: '0.82rem', fontWeight: 600, color: '#09090b', lineHeight: 1.38 }}>
+            <span style={{ color: '#71717a', marginRight: 6, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{index + 1}.</span>
+            {q.label}
+            {q.required && <span style={{ color: '#09090b', marginLeft: 4, fontWeight: 800 }}>*</span>}
+          </label>
+          {q.type === 'multi_choice' && q.maxSelect && (
+            <span
+              style={{
+                fontSize: '0.64rem',
+                fontWeight: 700,
+                padding: '2px 7px',
+                borderRadius: 2,
+                background: '#fafafa',
+                color: '#09090b',
+                border: '1px solid #d4d4d8',
+                whiteSpace: 'nowrap',
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {(Array.isArray(val) ? val.length : 0)} / {q.maxSelect}
+            </span>
+          )}
+        </div>
+
+        {q.type === 'text' && (
+          <input
+            type="text"
+            style={S.inputPlain}
+            placeholder={q.placeholder || 'Ingrese la respuesta...'}
+            value={val || ''}
+            onChange={(e) => setAnswer(q.id, e.target.value)}
+          />
+        )}
+
+        {q.type === 'textarea' && (
+          <textarea
+            rows={3}
+            style={{ ...S.inputPlain, height: 'auto', padding: '9px 12px', resize: 'vertical', lineHeight: 1.45 }}
+            placeholder={q.placeholder || 'Escriba observaciones o detalle...'}
+            value={val || ''}
+            onChange={(e) => setAnswer(q.id, e.target.value)}
+          />
+        )}
+
+        {q.type === 'number' && (
+          <input
+            type="number"
+            style={S.inputPlain}
+            placeholder={q.placeholder || '0'}
+            value={val ?? ''}
+            onChange={(e) => setAnswer(q.id, e.target.value)}
+          />
+        )}
+
+        {q.type === 'date' && (
+          <input
+            type="date"
+            style={S.inputPlain}
+            value={val || ''}
+            onChange={(e) => setAnswer(q.id, e.target.value)}
+          />
+        )}
+
+        {q.type === 'photo' && (
+          <PhotoCaptureField
+            value={val || ''}
+            onChange={(img) => setAnswer(q.id, img)}
+            disabled={saving}
+            compact
+          />
+        )}
+
+        {q.type === 'yes_no' && (
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            {['Sí', 'No'].map((opt) => {
+              const selected = val === opt;
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => setAnswer(q.id, opt)}
+                  style={{
+                    height: 38,
+                    borderRadius: 2,
+                    border: `1px solid ${selected ? '#09090b' : '#d4d4d8'}`,
+                    background: selected ? '#09090b' : '#ffffff',
+                    color: selected ? '#ffffff' : '#27272a',
+                    fontWeight: 600,
+                    fontSize: '0.8rem',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                  }}
+                >
+                  {selected && <Check size={13} strokeWidth={3} />}
+                  <span>{opt}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {q.type === 'scale' && (
+          <div style={{ padding: '4px 0 2px' }}>
+            <StarRating value={Number(val || 0)} onChange={(n) => setAnswer(q.id, n)} />
+          </div>
+        )}
+
+        {q.type === 'single_choice' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            {(q.options || []).map((opt) => {
+              const selected = val === opt;
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => setAnswer(q.id, opt)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    padding: '9px 11px',
+                    borderRadius: 2,
+                    border: `1px solid ${selected ? '#09090b' : '#e4e4e7'}`,
+                    background: selected ? '#fafafa' : '#ffffff',
+                    color: '#09090b',
+                    fontSize: '0.8rem',
+                    fontWeight: selected ? 600 : 500,
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                  }}
+                >
+                  <span>{opt}</span>
+                  <div
+                    style={{
+                      width: 15,
+                      height: 15,
+                      borderRadius: '50%',
+                      border: `1.5px solid ${selected ? '#09090b' : '#d4d4d8'}`,
+                      background: selected ? '#09090b' : 'transparent',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {selected && <Check size={9} color="#ffffff" strokeWidth={3.5} />}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {q.type === 'multi_choice' && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {(q.options || []).map((opt) => {
+              const list = Array.isArray(val) ? val : [];
+              const selected = list.includes(opt);
+              const maxReached = q.maxSelect && list.length >= q.maxSelect && !selected;
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  disabled={maxReached}
+                  onClick={() => toggleMultiOption(q, opt)}
+                  style={{
+                    padding: '7px 10px',
+                    borderRadius: 2,
+                    border: `1px solid ${selected ? '#09090b' : '#d4d4d8'}`,
+                    background: selected ? '#09090b' : '#ffffff',
+                    color: selected ? '#ffffff' : maxReached ? '#a1a1aa' : '#27272a',
+                    fontSize: '0.74rem',
+                    fontWeight: selected ? 600 : 500,
+                    cursor: maxReached ? 'not-allowed' : 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    opacity: maxReached ? 0.55 : 1,
+                  }}
+                >
+                  <div
+                    style={{
+                      width: 13,
+                      height: 13,
+                      borderRadius: 1,
+                      border: `1px solid ${selected ? '#ffffff' : '#a1a1aa'}`,
+                      background: selected ? '#ffffff' : 'transparent',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {selected && <Check size={9} color="#09090b" strokeWidth={3.5} />}
+                  </div>
+                  <span>{opt}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const renderStep = () => {
     switch (step) {
-      /* PORTADA DEL ENCUESTADOR - DISEÑO FORMAL E INSTITUCIONAL */
+      /* PORTADA OPERADOR ENSING */
       case 0:
         return (
-          <motion.div key="s0" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={{ ...S.hero, padding: '24px 20px', background: '#f8fafc' }}>
-            {/* Botón de configuración/administración discreto */}
-            <button
-              onClick={() => setShowAdmin(true)}
-              style={{
-                position: 'absolute',
-                top: 14,
-                left: 14,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 5,
-                borderRadius: 8,
-                padding: '6px 12px',
-                cursor: 'pointer',
-                zIndex: 50,
-                background: '#ffffff',
-                border: '1px solid #cbd5e1',
-                color: '#475569',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-              }}
-            >
-              <Settings size={13} color="#475569" />
-              <span>Configuración</span>
-              {total > 0 && (
-                <span style={{ background: '#0c2340', color: '#fff', borderRadius: 4, padding: '1px 5px', fontSize: 10, fontWeight: 600 }}>
-                  {total}
-                </span>
-              )}
-            </button>
-
-            {/* Tarjeta de Encabezado Institucional Oficial */}
+          <motion.div key="s0" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={S.hero}>
+            {/* Encabezado de Marca Corporativo Blanco */}
             <div
               style={{
                 width: '100%',
                 background: '#ffffff',
-                border: '1px solid #e2e8f0',
-                borderRadius: 8,
-                padding: '20px 18px',
-                marginBottom: 14,
-                boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
+                border: '1px solid #eaecf0',
+                borderRadius: 6,
+                padding: '20px 18px 16px',
+                marginBottom: 10,
                 textAlign: 'center',
-                marginTop: 28,
               }}
             >
-              <div
-                style={{
-                  width: 130,
-                  height: 64,
-                  margin: '0 auto 12px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  background: '#ffffff',
-                  padding: '4px 8px',
-                  borderRadius: 8,
-                }}
-              >
-                <img
-                  src="/logo.png"
-                  alt="Renovación Montufareña"
-                  style={{ width: '100%', height: 'auto', maxHeight: 56, objectFit: 'contain' }}
-                />
-              </div>
+              <img
+                src={BRAND.logo}
+                onError={(e) => { e.currentTarget.src = BRAND.logoFallback; }}
+                alt="ENSING"
+                style={{ height: 48, width: 'auto', objectFit: 'contain', display: 'block', margin: '0 auto 12px' }}
+              />
 
-              <h1 style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '0 0 4px 0', letterSpacing: '-0.02em', textTransform: 'uppercase' }}>
-                BRIGADA RENOVACIÓN · MONTÚFAR
+              <h1 style={{ fontSize: '0.98rem', fontWeight: 700, color: '#09090b', margin: '0 0 4px' }}>
+                {formConfig?.projectName || 'Toma de Datos en Tiempo Real · ENSING'}
               </h1>
-              <p style={{ fontSize: '0.78rem', color: '#64748b', margin: 0, fontWeight: 600 }}>
-                Sistema Oficial de Empadronamiento y Consulta Territorial
+              <p style={{ fontSize: '0.73rem', color: '#71717a', margin: 0, lineHeight: 1.45 }}>
+                {formConfig?.projectDescription || BRAND.tagline}
               </p>
+
+              <div style={{ display: 'flex', justifyContent: 'center', gap: 6, marginTop: 12, flexWrap: 'wrap' }}>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    fontSize: '0.65rem',
+                    fontWeight: 700,
+                    letterSpacing: '0.05em',
+                    textTransform: 'uppercase',
+                    color: '#09090b',
+                    background: '#fafafa',
+                    border: '1px solid #d4d4d8',
+                    padding: '3px 8px',
+                    borderRadius: 2,
+                  }}
+                >
+                  <ClipboardList size={10} />
+                  {activeQuestions.length} {activeQuestions.length === 1 ? 'pregunta activa' : 'preguntas activas'}
+                </span>
+                <button
+                  type="button"
+                  onClick={refreshFormSchema}
+                  className="btn-secondary-hover"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    fontSize: '0.65rem',
+                    fontWeight: 600,
+                    color: '#3f3f46',
+                    background: '#ffffff',
+                    border: '1px solid #d4d4d8',
+                    padding: '3px 8px',
+                    borderRadius: 2,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <RefreshCw size={10} className={syncingForm ? 'spin' : ''} />
+                  {syncingForm ? 'Sincronizando…' : 'Actualizar formulario'}
+                </button>
+              </div>
             </div>
 
-            {/* Ficha Oficial de Acreditación del Brigadista */}
+            {/* Tarjeta de Operador */}
             <div
               style={{
                 width: '100%',
                 background: '#ffffff',
-                border: '1px solid #e2e8f0',
-                borderRadius: 4,
-                padding: '12px 16px',
-                marginBottom: 12,
-                boxSizing: 'border-box',
+                border: '1px solid #e4e4e7',
+                borderRadius: 2,
+                padding: '12px 14px',
+                marginBottom: 10,
                 textAlign: 'left',
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                <span style={{ fontSize: '0.65rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  ACREDITACIÓN OPERATIVA DEL BRIGADISTA
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <span style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em' }}>
+                  Operador Acreditado
                 </span>
-                <span style={{ fontSize: '0.68rem', fontWeight: 600, color: '#0c2340' }}>
-                  Cantón Montúfar · Carchi
+                <span style={{ fontSize: '0.62rem', fontWeight: 700, color: '#09090b', letterSpacing: '0.08em' }}>
+                  ENSING
                 </span>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#0c2340', fontWeight: 600, fontSize: '0.92rem' }}>
-                <User size={16} color="#0c2340" />
-                <span>{config?.name || 'Brigadista Acreditado'}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, color: '#09090b', fontWeight: 700, fontSize: '0.88rem' }}>
+                <User size={14} color="#09090b" />
+                <span>{config?.name || 'Operador ENSING'}</span>
               </div>
-              <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: 2 }}>
-                Credencial Oficial: {config?.email || 'brigada@montufar.gob.ec'}
+              <div style={{ fontSize: '0.71rem', color: '#71717a', marginTop: 2 }}>
+                {config?.email || 'operador@ensing.com'}
               </div>
             </div>
 
-            {/* Estado GPS Discreto y Profesional */}
+            {/* Estado GPS con indicador de precisión y ajuste en mapa */}
+            {(() => {
+              const gpsQuality = getAccuracyQuality(userCoords?.accuracy, userCoords?.source);
+              return (
+                <div
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    padding: '11px 14px',
+                    borderRadius: 2,
+                    background: '#ffffff',
+                    border: '1px solid #e4e4e7',
+                    marginBottom: 10,
+                    textAlign: 'left',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                      <div style={{ width: 7, height: 7, borderRadius: '50%', background: userCoords ? gpsQuality.color : '#a1a1aa', flexShrink: 0 }} />
+                      <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#09090b', fontFamily: userCoords ? 'monospace' : 'inherit', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {userCoords
+                          ? `${Number(userCoords.lat).toFixed(5)}, ${Number(userCoords.lng).toFixed(5)}`
+                          : 'Geolocalización GPS: Sin señal'}
+                      </span>
+                    </div>
+                    <span
+                      style={{
+                        fontSize: '0.6rem',
+                        fontWeight: 700,
+                        letterSpacing: '0.05em',
+                        color: '#09090b',
+                        background: '#fafafa',
+                        border: '1px solid #d4d4d8',
+                        padding: '2px 7px',
+                        borderRadius: 2,
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {userCoords ? gpsQuality.short : 'INACTIVO'}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      disabled={calibratingGPS}
+                      onClick={() => requestLocationPermission({ showFeedback: true })}
+                      className="btn-secondary-hover"
+                      style={{
+                        flex: 1,
+                        height: 36,
+                        borderRadius: 4,
+                        border: '1px solid #d4d4d8',
+                        background: '#ffffff',
+                        color: '#09090b',
+                        fontSize: '0.72rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                      }}
+                    >
+                      <Crosshair size={12} className={calibratingGPS ? 'spin' : ''} />
+                      <span>{calibratingGPS ? 'Calibrando…' : 'Calibrar GPS'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowLocationPicker(true)}
+                      className="btn-secondary-hover"
+                      style={{
+                        flex: 1,
+                        height: 36,
+                        borderRadius: 4,
+                        border: '1px solid #d4d4d8',
+                        background: '#ffffff',
+                        color: '#18181b',
+                        fontSize: '0.72rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                      }}
+                    >
+                      <MapPin size={12} />
+                      <span>Ajustar en Mapa</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Avance Diario */}
             <div
-              onClick={() => {
-                if (!liveTrackingActive) requestLocationPermission();
-              }}
               style={{
                 width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '9px 14px',
-                borderRadius: 4,
                 background: '#ffffff',
-                border: '1px solid #cbd5e1',
+                border: '1px solid #e4e4e7',
+                borderRadius: 2,
+                padding: '11px 14px',
                 marginBottom: 14,
-                boxSizing: 'border-box',
-                cursor: liveTrackingActive ? 'default' : 'pointer',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div style={{ width: 7, height: 7, borderRadius: '50%', background: liveTrackingActive ? '#15803d' : '#94a3b8' }} />
-                <span style={{ fontSize: '0.74rem', fontWeight: 600, color: '#334155' }}>
-                  {liveTrackingActive ? 'Geolocalización GNSS: Enlace Satelital Activo' : 'Geolocalización GNSS: Inactiva'}
-                </span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 600, marginBottom: 7 }}>
+                <span style={{ color: '#71717a' }}>Registros de hoy</span>
+                <span style={{ color: '#09090b', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{todayCt} / {config?.goal || 20} ({pctGoal}%)</span>
               </div>
-              <span
-                style={{
-                  fontSize: '0.64rem',
-                  fontWeight: 600,
-                  color: liveTrackingActive ? '#15803d' : '#475569',
-                  background: liveTrackingActive ? '#f0fdf4' : '#f1f5f9',
-                  border: `1px solid ${liveTrackingActive ? '#bbf7d0' : '#cbd5e1'}`,
-                  padding: '2px 8px',
-                  borderRadius: 3,
-                  textTransform: 'uppercase',
-                  letterSpacing: '0.04em',
-                }}
-              >
-                {liveTrackingActive ? 'ENLACE ACTIVO' : 'ACTIVAR'}
-              </span>
-            </div>
-
-            {/* Barra de Avance de la Jornada */}
-            <div
-              style={{
-                width: '100%',
-                background: '#ffffff',
-                border: '1px solid #e2e8f0',
-                borderRadius: 4,
-                padding: '12px 16px',
-                marginBottom: 16,
-                boxSizing: 'border-box',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', fontWeight: 600, marginBottom: 6 }}>
-                <span style={{ color: '#64748b' }}>Cobertura Nominal del Despliegue:</span>
-                <span style={{ color: '#0c2340', fontWeight: 600 }}>{todayCt} de {config?.goal || 20} predios ({pctGoal}%)</span>
-              </div>
-              <div style={{ height: 5, background: '#f1f5f9', borderRadius: 3, overflow: 'hidden' }}>
-                <div style={{ height: '100%', width: `${pctGoal}%`, background: '#0c2340', borderRadius: 3 }} />
+              <div style={{ height: 4, background: '#f4f4f5', borderRadius: 1, overflow: 'hidden' }}>
+                <div style={{ height: '100%', width: `${pctGoal}%`, background: '#09090b', borderRadius: 1, transition: 'width 0.4s ease' }} />
               </div>
             </div>
 
-            {/* Botón Principal de Acción */}
             <button
-              onClick={handleStartSurvey}
+              type="button"
+              onClick={handleStartCapture}
+              className="btn-primary-hover"
               style={{
                 width: '100%',
-                height: 48,
-                borderRadius: 4,
-                border: 'none',
-                background: '#0c2340',
+                height: 46,
+                borderRadius: 2,
+                border: '1px solid #09090b',
+                background: '#09090b',
                 color: '#ffffff',
                 fontWeight: 600,
-                fontSize: '0.9rem',
+                fontSize: '0.82rem',
+                letterSpacing: '0.06em',
                 cursor: 'pointer',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: 8,
-                boxShadow: '0 1px 3px rgba(15,23,42,0.15)',
               }}
             >
-              <FileText size={16} />
-              <span>INICIAR LEVANTAMIENTO TERRITORIAL</span>
+              <FileText size={15} />
+              <span>INICIAR TOMA DE DATOS</span>
             </button>
           </motion.div>
         );
 
-      /* PASO 1 · DATOS PRINCIPALES DEL ENCUESTADO Y VIVIENDA */
+      /* PASO 1 · FORMULARIO DINÁMICO */
       case 1:
         return (
-          <motion.div key="s1" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={{ ...S.page, background: '#f8fafc' }}>
+          <motion.div key="s1" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={S.page}>
             <div style={S.pageHeader}>
               <div style={S.stepIcon}>
-                <FileText size={18} color="#0c2340" />
+                <ClipboardList size={15} color="#18181b" />
               </div>
-              <div>
-                <h2 style={{ ...S.pageTitle, color: '#0c2340', margin: 0 }}>Sección 1 · Georreferenciación e Inmueble</h2>
-                <p style={{ margin: 0, fontSize: '0.74rem', color: '#64748b' }}>Ficha técnica de empadronamiento territorial · Cantón Montúfar</p>
+              <div style={{ minWidth: 0 }}>
+                <h2 style={S.pageTitle}>Paso 1 · Captura de Datos</h2>
+                <p style={{ margin: 0, fontSize: '0.71rem', color: '#71717a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {formConfig?.projectName || 'Formulario activo ENSING'}
+                </p>
               </div>
             </div>
 
-            {/* INDICADOR DE POSICIÓN SATELITAL GPS EN TIEMPO REAL */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                background: '#ffffff',
-                border: '1px solid #cbd5e1',
-                borderRadius: 4,
-                padding: '7px 12px',
-                marginBottom: 10,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.73rem', fontWeight: 600, color: '#0c2340' }}>
-                <Navigation size={13} color="#2563eb" />
-                <span>
-                  {userCoords
-                    ? `Coordenadas GNSS: ${Number(userCoords.lat).toFixed(5)}, ${Number(userCoords.lng).toFixed(5)}`
-                    : 'Sincronizando señal GNSS...'}
-                </span>
-                {userCoords?.accuracy && (
-                  <span style={{ fontSize: '0.65rem', color: '#16a34a', fontWeight: 600 }}>
-                    (±{Math.round(userCoords.accuracy)}m)
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={requestLocationPermission}
-                style={{
-                  background: '#f1f5f9',
-                  border: '1px solid #cbd5e1',
-                  borderRadius: 3,
-                  padding: '2px 8px',
-                  fontSize: '0.66rem',
-                  fontWeight: 600,
-                  color: '#0c2340',
-                  cursor: 'pointer',
-                }}
-              >
-                Actualizar GNSS
-              </button>
-            </div>
+            {/* Barra GPS de precisión y ajuste manual */}
+            {(() => {
+              const gpsQuality = getAccuracyQuality(userCoords?.accuracy, userCoords?.source);
+              return (
+                <div
+                  style={{
+                    background: '#ffffff',
+                    border: '1px solid #e4e4e7',
+                    borderRadius: 2,
+                    padding: '8px 11px',
+                    marginBottom: 10,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.7rem', fontWeight: 600, color: '#09090b' }}>
+                      <Navigation size={11} color="#09090b" />
+                      <span style={{ fontFamily: userCoords ? 'monospace' : 'inherit' }}>
+                        {userCoords
+                          ? `${Number(userCoords.lat).toFixed(5)}, ${Number(userCoords.lng).toFixed(5)}`
+                          : 'Buscando señal satelital…'}
+                      </span>
+                      {userCoords && (
+                        <span style={{ fontSize: '0.62rem', color: '#52525b', fontWeight: 600 }}>
+                          ({gpsQuality.short})
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      <button
+                        type="button"
+                        disabled={calibratingGPS}
+                        onClick={() => requestLocationPermission({ showFeedback: true })}
+                        className="btn-secondary-hover"
+                        style={{
+                          background: '#ffffff',
+                          border: '1px solid #d4d4d8',
+                          borderRadius: 2,
+                          padding: '3px 7px',
+                          fontSize: '0.64rem',
+                          fontWeight: 600,
+                          color: '#09090b',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {calibratingGPS ? 'Calibrando…' : 'Calibrar'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowLocationPicker(true)}
+                        className="btn-secondary-hover"
+                        style={{
+                          background: '#ffffff',
+                          border: '1px solid #d4d4d8',
+                          borderRadius: 3,
+                          padding: '3px 7px',
+                          fontSize: '0.64rem',
+                          fontWeight: 600,
+                          color: '#18181b',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Ajustar Mapa
+                      </button>
+                    </div>
+                  </div>
+                  {gpsQuality.level === 'poor' && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, padding: '5px 8px', background: '#fafafa', borderLeft: '2px solid #09090b', fontSize: '0.67rem', color: '#3f3f46', fontWeight: 500 }}>
+                      <AlertTriangle size={11} color="#09090b" style={{ flexShrink: 0 }} />
+                      <span>Señal aproximada (±{Math.round(userCoords.accuracy)}m). Pulse "Ajustar Mapa" para precisión exacta.</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
-            <div style={{ flex: 1, overflowY: 'auto', paddingRight: 4, display: 'flex', flexDirection: 'column', gap: 12 }} className="custom-scrollbar">
-              {/* CAMPO 1: FECHA Y HORA */}
-              <div>
-                <label style={{ fontSize: '0.7rem', fontWeight: 600, color: '#334155', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  <Calendar size={13} color="#64748b" />
-                  <span>FECHA Y HORA DE INTERVENCIÓN</span>
-                </label>
-                <div style={S.inputWrap}>
-                  <Calendar size={15} color="#94a3b8" style={S.inputIcon} />
+            <div style={{ flex: 1, overflowY: 'auto', paddingRight: 4, display: 'flex', flexDirection: 'column', gap: 9 }} className="custom-scrollbar">
+              {/* Identificación del Punto */}
+              <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 2, padding: '12px 13px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.09em' }}>
+                  Identificación del Punto y Fecha
+                </div>
+                <div className="field-id-grid">
+                  <div>
+                    <label style={S.miniLabel}>Referencia / Punto</label>
+                    <input
+                      type="text"
+                      style={S.inputPlain}
+                      placeholder="Ej. Cliente / Código"
+                      value={formData.referencia}
+                      onChange={(e) => setField('referencia', e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label style={S.miniLabel}>Zona / Sector (Opcional)</label>
+                    <input
+                      type="text"
+                      style={S.inputPlain}
+                      placeholder="Ej. Zona Norte"
+                      value={formData.zona}
+                      onChange={(e) => setField('zona', e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label style={S.miniLabel}>Fecha y Hora</label>
                   <input
                     type="datetime-local"
-                    style={{ ...S.input, background: '#ffffff', border: '1px solid #cbd5e1', color: '#0c2340', borderRadius: 4 }}
+                    style={S.inputPlain}
                     value={formData.fecha || getLocalDatetimeString()}
                     onChange={(e) => setField('fecha', e.target.value)}
                   />
                 </div>
               </div>
 
-              {/* CAMPO 3: MANZANA (CÓDIGO CENSAL AUTOMÁTICO POR GPS) */}
-              <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
-                  <label style={{ fontSize: '0.7rem', fontWeight: 600, color: '#334155', display: 'flex', alignItems: 'center', gap: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    <Hash size={13} color="#64748b" />
-                    <span>CÓDIGO CENSAL DE MANZANA (INEC / CPV) *</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (userCoords) {
-                        const code = autoDetectManzana(userCoords.lat, userCoords.lng);
-                        if (code) {
-                          setField('manzana', code);
-                        } else {
-                          alert('Ubicación fuera del perímetro urbano censal de San Gabriel o señal en calibración.');
-                        }
-                      } else {
-                        requestLocationPermission();
-                      }
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      background: '#f1f5f9',
-                      border: '1px solid #cbd5e1',
-                      color: '#0c2340',
-                      borderRadius: 3,
-                      padding: '3px 8px',
-                      fontSize: '0.68rem',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Navigation size={11} color="#0c2340" />
-                    <span>Auto-detectar CPV</span>
-                  </button>
-                </div>
-                <div style={S.inputWrap}>
-                  <Hash size={15} color="#94a3b8" style={S.inputIcon} />
-                  <input
-                    style={{ ...S.input, background: '#ffffff', border: '1px solid #cbd5e1', color: '#0c2340', borderRadius: 4 }}
-                    placeholder="Código Oficial INEC (ej. 040550001010002)"
-                    value={formData.manzana}
-                    onChange={(e) => setField('manzana', e.target.value)}
-                  />
-                </div>
-                {formData.manzana ? (
-                  <div style={{ marginTop: 4, fontSize: '0.7rem', color: '#15803d', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <CheckCircle2 size={12} color="#15803d" />
-                    <span>Polígono censal asignado: {formData.manzana}</span>
-                  </div>
-                ) : (
-                  <div style={{ marginTop: 4, fontSize: '0.68rem', color: '#64748b' }}>
-                    Identificación automática del código censal a partir de coordenadas satelitales.
-                  </div>
-                )}
-              </div>
-
-              {/* CAMPO 4: NÚMERO DE MEDIDOR O CASA */}
-              <div>
-                <label style={{ fontSize: '0.7rem', fontWeight: 600, color: '#334155', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  <Home size={13} color="#64748b" />
-                  <span>NÚMERO DE MEDIDOR / NOMENCLATURA PREDIAL</span>
-                </label>
-                <div style={S.inputWrap}>
-                  <Home size={15} color="#94a3b8" style={S.inputIcon} />
-                  <input
-                    style={{ ...S.input, background: '#ffffff', border: '1px solid #cbd5e1', color: '#0c2340', borderRadius: 4 }}
-                    placeholder="Identificador oficial de medidor o numeración física..."
-                    value={formData.numero_medidor_casa}
-                    onChange={(e) => setField('numero_medidor_casa', e.target.value)}
-                  />
-                </div>
-              </div>
-
-              {/* CAMPO 5: DESCRIPCIÓN DE LA CASA */}
-              <div>
-                <label style={{ fontSize: '0.7rem', fontWeight: 600, color: '#334155', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  <FileText size={13} color="#64748b" />
-                  <span>CARACTERÍSTICAS FÍSICAS Y FACHADA DEL INMUEBLE</span>
-                </label>
-                <textarea
-                  rows={2}
+              {/* Preguntas dinámicas */}
+              {activeQuestions.length === 0 ? (
+                <div
                   style={{
-                    width: '100%',
-                    padding: '10px 14px',
-                    borderRadius: 4,
-                    border: '1px solid #cbd5e1',
                     background: '#ffffff',
-                    color: '#0c2340',
-                    fontSize: '0.82rem',
-                    boxSizing: 'border-box',
-                    fontFamily: 'inherit',
-                    outline: 'none',
-                    resize: 'none',
+                    border: '1px dashed #d4d4d8',
+                    borderRadius: 2,
+                    padding: '22px 16px',
+                    textAlign: 'center',
+                    color: '#71717a',
+                    fontSize: '0.78rem',
                   }}
-                  placeholder="Color de fachada, plantas, cerramiento, portón o características físicas particulares..."
-                  value={formData.descripcion_casa}
-                  onChange={(e) => setField('descripcion_casa', e.target.value)}
+                >
+                  Aún no hay preguntas configuradas. El administrador puede agregarlas desde el módulo <strong>Preguntas</strong>.
+                </div>
+              ) : (
+                activeQuestions.map((q, idx) => renderDynamicQuestion(q, idx))
+              )}
+
+              {/* Evidencia Fotográfica (Tomar o Subir Foto) */}
+              <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 4, padding: '12px 13px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <span style={{ fontSize: '0.61rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                    Evidencia Fotográfica (Opcional)
+                  </span>
+                  {formData.photo_url && (
+                    <span style={{ fontSize: '0.62rem', fontWeight: 600, color: '#18181b' }}>Adjunta</span>
+                  )}
+                </div>
+                <PhotoCaptureField
+                  value={formData.photo_url || ''}
+                  onChange={(img) => setField('photo_url', img)}
+                  disabled={saving}
+                  compact
                 />
               </div>
 
-              {/* PREGUNTA: PROBLEMAS MUNICIPALES PRIORITARIOS (MÍNIMO 1, MÁXIMO 3) */}
-              <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 4, padding: '14px 14px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 6, gap: 8 }}>
-                  <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#0c2340', display: 'flex', alignItems: 'flex-start', gap: 6, lineHeight: 1.35 }}>
-                    <AlertCircle size={16} color="#0c2340" style={{ flexShrink: 0, marginTop: 1 }} />
-                    <span>Demanda o prioridad sectorial de mayor urgencia para la administración municipal:</span>
-                  </label>
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                  <span style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: 600 }}>
-                    Seleccione entre 1 y 3 demandas prioritarias
+              {/* Incidencias rápidas */}
+              {(visibleStatusIds.has('ausente') || visibleStatusIds.has('no_aplica')) && (
+                <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 2, padding: '11px 13px' }}>
+                  <span style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.09em', display: 'block', marginBottom: 8, textAlign: 'center' }}>
+                    Registro Rápido de Incidencia
                   </span>
-                  <span
-                    style={{
-                      fontSize: '0.7rem',
-                      fontWeight: 600,
-                      padding: '2px 8px',
-                      borderRadius: 3,
-                      background: (selectedPriorities.length >= 1 && selectedPriorities.length <= 3) ? '#f0fdf4' : '#fffbeb',
-                      color: (selectedPriorities.length >= 1 && selectedPriorities.length <= 3) ? '#15803d' : '#b45309',
-                      border: `1px solid ${(selectedPriorities.length >= 1 && selectedPriorities.length <= 3) ? '#bbf7d0' : '#fde68a'}`,
-                    }}
-                  >
-                    {selectedPriorities.length} / 3 registradas
-                  </span>
-                </div>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-                  {PROBLEMAS_MUNICIPALES_PRIORITARIOS.map((prob) => {
-                    const isSelected = selectedPriorities.includes(prob);
-                    const isMaxReached = selectedPriorities.length >= 3 && !isSelected;
-                    return (
+                  <div style={{ display: 'grid', gridTemplateColumns: visibleStatusIds.has('ausente') && visibleStatusIds.has('no_aplica') ? '1fr 1fr' : '1fr', gap: 8 }}>
+                    {visibleStatusIds.has('ausente') && (
                       <button
-                        key={prob}
                         type="button"
-                        onClick={() => togglePriorityProblem(prob)}
+                        disabled={saving}
+                        onClick={() => submitCapture('ausente')}
+                        className="btn-secondary-hover"
                         style={{
-                          padding: '7px 11px',
-                          borderRadius: 4,
-                          border: `1.5px solid ${isSelected ? '#0c2340' : '#cbd5e1'}`,
-                          background: isSelected ? '#0c2340' : (isMaxReached ? '#f8fafc' : '#ffffff'),
-                          color: isSelected ? '#ffffff' : (isMaxReached ? '#94a3b8' : '#334155'),
-                          fontSize: '0.74rem',
-                          fontWeight: isSelected ? 800 : 600,
-                          cursor: isMaxReached ? 'not-allowed' : 'pointer',
                           display: 'flex',
                           alignItems: 'center',
-                          gap: 6,
-                          textAlign: 'left',
-                          opacity: isMaxReached ? 0.6 : 1,
-                          transition: 'all 0.15s ease',
+                          justifyContent: 'center',
+                          gap: 7,
+                          height: 36,
+                          borderRadius: 2,
+                          border: '1px solid #d4d4d8',
+                          background: '#ffffff',
+                          color: '#09090b',
+                          fontWeight: 600,
+                          fontSize: '0.71rem',
+                          cursor: 'pointer',
                         }}
                       >
-                        {isSelected ? (
-                          <div style={{ width: 13, height: 13, borderRadius: '50%', background: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                            <Check size={9} color="#0c2340" strokeWidth={3.5} />
-                          </div>
-                        ) : (
-                          <div style={{ width: 13, height: 13, borderRadius: '50%', border: '1.5px solid #cbd5e1', flexShrink: 0 }} />
-                        )}
-                        <span>{prob}</span>
+                        <span style={{ width: 8, height: 8, borderRadius: '50%', background: statusConfig.ausente?.color || '#ffffff', border: `1.5px solid ${statusConfig.ausente?.border || '#09090b'}`, flexShrink: 0 }} />
+                        <span>{statusConfig.ausente?.label}</span>
                       </button>
-                    );
-                  })}
-                </div>
-
-                {selectedPriorities.includes('Otro (especificar)') && (
-                  <div style={{ marginTop: 8 }}>
-                    <input
-                      style={{ ...S.input, background: '#ffffff', border: '1px solid #cbd5e1', color: '#0c2340', height: 40, fontSize: '0.8rem', borderRadius: 4 }}
-                      placeholder="Especifique la demanda sectorial no listada..."
-                      value={formData.problema_prioritario_otro || ''}
-                      onChange={(e) => setField('problema_prioritario_otro', e.target.value)}
-                    />
+                    )}
+                    {visibleStatusIds.has('no_aplica') && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => submitCapture('no_aplica')}
+                        className="btn-secondary-hover"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 7,
+                          height: 36,
+                          borderRadius: 4,
+                          border: '1px solid #d4d4d8',
+                          background: '#f9fafb',
+                          color: '#18181b',
+                          fontWeight: 600,
+                          fontSize: '0.71rem',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <span style={{ width: 8, height: 8, borderRadius: '50%', background: statusConfig.no_aplica?.color || '#71717a', border: '1.5px solid #52525b', flexShrink: 0 }} />
+                        <span>{statusConfig.no_aplica?.label}</span>
+                      </button>
+                    )}
                   </div>
-                )}
-              </div>
-            </div>
-
-            {/* INCIDENCIAS DIRECTAS EN TERRITORIO (NOVEDADES OPERATIVAS) */}
-            <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 4, padding: '12px 14px', marginTop: 10 }}>
-              <span style={{ fontSize: '0.65rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block', marginBottom: 8, textAlign: 'center' }}>
-                NOVEDADES OPERATIVAS DE VISITA IN SITU:
-              </span>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => saveIncidentFromStep1('nadie_en_casa')}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                    height: 44,
-                    borderRadius: 4,
-                    border: '1px solid #cbd5e1',
-                    background: '#ffffff',
-                    color: '#0c2340',
-                    fontWeight: 600,
-                    fontSize: '0.78rem',
-                    cursor: 'pointer',
-                    boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
-                  }}
-                >
-                  <span style={{ width: 12, height: 12, borderRadius: '50%', background: '#ffffff', border: '2px solid #0c2340', display: 'inline-block', flexShrink: 0 }} />
-                  <span>Sin Respuesta en Domicilio</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => saveIncidentFromStep1('no_trabajable')}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                    height: 44,
-                    borderRadius: 4,
-                    border: '1px solid #475569',
-                    background: '#475569',
-                    color: '#ffffff',
-                    fontWeight: 600,
-                    fontSize: '0.78rem',
-                    cursor: 'pointer',
-                    boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
-                  }}
-                >
-                  <span style={{ width: 12, height: 12, borderRadius: '50%', background: '#475569', border: '2px solid #ffffff', display: 'inline-block', flexShrink: 0 }} />
-                  <span>Predio No Trabajable</span>
-                </button>
-              </div>
+                </div>
+              )}
             </div>
 
             <button
-              disabled={!canSaveStep1}
-              onClick={handleNext}
+              type="button"
+              disabled={!canContinueStep1}
+              onClick={() => setStep(2)}
+              className="btn-primary-hover"
               style={{
                 width: '100%',
-                height: 46,
-                borderRadius: 4,
-                border: 'none',
-                background: canSaveStep1 ? '#0c2340' : '#cbd5e1',
-                color: '#ffffff',
+                height: 44,
+                borderRadius: 2,
+                border: `1px solid ${canContinueStep1 ? '#09090b' : '#e4e4e7'}`,
+                background: canContinueStep1 ? '#09090b' : '#e4e4e7',
+                color: canContinueStep1 ? '#ffffff' : '#a1a1aa',
                 fontWeight: 600,
-                fontSize: '0.86rem',
-                cursor: canSaveStep1 ? 'pointer' : 'not-allowed',
+                fontSize: '0.8rem',
+                letterSpacing: '0.05em',
+                cursor: canContinueStep1 ? 'pointer' : 'not-allowed',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                gap: 8,
-                marginTop: 8,
+                gap: 7,
+                marginTop: 10,
               }}
             >
-              <span>CONTINUAR A CONSULTA ELECTORAL</span>
-              <ChevronRight size={16} strokeWidth={2.2} />
+              <span>CONTINUAR A CLASIFICACIÓN</span>
+              <ChevronRight size={15} strokeWidth={2.4} />
             </button>
-            {!canSaveStep1 && formData.manzana?.trim() && selectedPriorities.length === 0 && (
-              <p style={{ margin: '6px 0 0', fontSize: '0.72rem', color: '#b45309', textAlign: 'center', fontWeight: 600 }}>
-                Seleccione al menos 1 prioridad municipal (máximo 3) para continuar.
+            {!canContinueStep1 && (
+              <p style={{ margin: '5px 0 0', fontSize: '0.69rem', color: '#52525b', textAlign: 'center', fontWeight: 500 }}>
+                Complete {missingRequiredQuestions.length} {missingRequiredQuestions.length === 1 ? 'pregunta obligatoria' : 'preguntas obligatorias'} (*) para continuar.
               </p>
             )}
           </motion.div>
         );
 
-      /* PASO 2 · PREGUNTAS LIGADAS A LA SEMAFORIZACIÓN */
+      /* PASO 2 · CLASIFICACIÓN Y ENVÍO */
       case 2:
         return (
-          <motion.div key="s2" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={{ ...S.page, background: '#f8fafc' }}>
+          <motion.div key="s2" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={S.page}>
             <div style={S.pageHeader}>
               <div style={S.stepIcon}>
-                <Award size={18} color="#0c2340" />
+                <Tag size={15} color="#18181b" />
               </div>
               <div>
-                <h2 style={{ ...S.pageTitle, color: '#0c2340', margin: 0 }}>Sección 2 · Consulta y Posicionamiento Electoral</h2>
-                <p style={{ margin: 0, fontSize: '0.74rem', color: '#64748b' }}>Evaluación técnica de tendencia de voto y receptividad territorial</p>
+                <h2 style={S.pageTitle}>Paso 2 · Clasificación y Envío</h2>
+                <p style={{ margin: 0, fontSize: '0.71rem', color: '#71717a' }}>
+                  Seleccione el estado del punto para el registro en mapa
+                </p>
               </div>
             </div>
 
-            <div style={{ flex: 1, overflowY: 'auto', marginBottom: 8, display: 'flex', flexDirection: 'column', gap: 12 }} className="custom-scrollbar">
-              {/* PREGUNTA 1: COMPROMISO EXPRESO DE RESPALDO CIUDADANO */}
-              <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 4, padding: '12px 14px' }}>
-                <span style={{ fontSize: '0.65rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block', marginBottom: 2 }}>
-                  1. COMPROMISO EXPRESO DE RESPALDO CIUDADANO
+            <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, paddingRight: 4 }} className="custom-scrollbar">
+              <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 2, padding: '13px 14px' }}>
+                <span style={{ fontSize: '0.6rem', fontWeight: 700, color: '#52525b', textTransform: 'uppercase', letterSpacing: '0.09em', display: 'block', marginBottom: 10 }}>
+                  Clasificación del Registro *
                 </span>
-                <h3 style={{ margin: '0 0 10px 0', fontSize: '0.9rem', fontWeight: 600, color: '#0c2340' }}>
-                  ¿Manifiesta el ciudadano su respaldo a la candidatura del Dr. Fabián Robles?
-                </h3>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {OPCIONES_APOYO.map((op) => {
-                    const isSelected = formData.apoyo_robles === op.id;
-                    const dotColor = op.id === 'si' ? '#15803d' : op.id === 'tal_vez' ? '#d97706' : '#dc2626';
-                    return (
-                      <button
-                        key={op.id}
-                        type="button"
-                        onClick={() => handleSelectApoyo(op.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          padding: '9px 12px',
-                          borderRadius: 4,
-                          border: `1.5px solid ${isSelected ? '#0c2340' : '#e2e8f0'}`,
-                          background: isSelected ? '#f8fafc' : '#ffffff',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                        }}
-                      >
-                        <div style={{ width: 8, height: 8, borderRadius: '50%', background: dotColor, flexShrink: 0 }} />
-                        <span style={{ flex: 1, fontSize: '0.82rem', fontWeight: isSelected ? 800 : 600, color: isSelected ? '#0c2340' : '#334155' }}>
-                          {op.label}
-                        </span>
-                        <div
-                          style={{
-                            width: 16,
-                            height: 16,
-                            borderRadius: '50%',
-                            border: `1.5px solid ${isSelected ? '#0c2340' : '#cbd5e1'}`,
-                            background: isSelected ? '#0c2340' : 'transparent',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            flexShrink: 0,
-                          }}
-                        >
-                          {isSelected && <Check size={10} color="#ffffff" strokeWidth={3} />}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* PREGUNTA 2: PROTOCOLO DE REVISITA Y SEGUIMIENTO */}
-              <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 4, padding: '12px 14px' }}>
-                <span style={{ fontSize: '0.65rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block', marginBottom: 2 }}>
-                  2. PROTOCOLO DE REVISITA Y SEGUIMIENTO TERRITORIAL
-                </span>
-                <h3 style={{ margin: '0 0 10px 0', fontSize: '0.9rem', fontWeight: 600, color: '#0c2340' }}>
-                  ¿Autoriza el ciudadano una visita de seguimiento para entrega de propuestas?
-                </h3>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {OPCIONES_REGRESAR.map((op) => {
-                    const isSelected = formData.podemos_regresar === op.id;
-                    const dotColor = op.id === 'si' ? '#15803d' : op.id === 'quizas' ? '#d97706' : '#dc2626';
-                    return (
-                      <button
-                        key={op.id}
-                        type="button"
-                        onClick={() => handleSelectRegresar(op.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          padding: '9px 12px',
-                          borderRadius: 4,
-                          border: `1.5px solid ${isSelected ? '#0c2340' : '#e2e8f0'}`,
-                          background: isSelected ? '#f8fafc' : '#ffffff',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                        }}
-                      >
-                        <div style={{ width: 8, height: 8, borderRadius: '50%', background: dotColor, flexShrink: 0 }} />
-                        <span style={{ flex: 1, fontSize: '0.82rem', fontWeight: isSelected ? 800 : 600, color: isSelected ? '#0c2340' : '#334155' }}>
-                          {op.label}
-                        </span>
-                        <div
-                          style={{
-                            width: 16,
-                            height: 16,
-                            borderRadius: '50%',
-                            border: `1.5px solid ${isSelected ? '#0c2340' : '#cbd5e1'}`,
-                            background: isSelected ? '#0c2340' : 'transparent',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            flexShrink: 0,
-                          }}
-                        >
-                          {isSelected && <Check size={10} color="#ffffff" strokeWidth={3} />}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* PREGUNTA 3: CLASIFICACIÓN DE SEMAFORIZACIÓN OFICIAL */}
-              <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 4, padding: '12px 14px' }}>
-                <span style={{ fontSize: '0.65rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block', marginBottom: 2 }}>
-                  3. CLASIFICACIÓN DE SEMAFORIZACIÓN ELECTORAL OFICIAL
-                </span>
-                <h3 style={{ margin: '0 0 10px 0', fontSize: '0.9rem', fontWeight: 600, color: '#0c2340' }}>
-                  Criterio técnico de intención de voto asignado al predio:
-                </h3>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {OPCIONES_VOTO_ROBLES.map((op) => {
-                    const isSelected = formData.votaria_robles === op.id;
-                    const statusDot = op.id === 'voto_seguro' ? '#15803d' : op.id === 'indeciso' ? '#d97706' : op.id === 'no_vota' ? '#dc2626' : op.id === 'nadie_en_casa' ? '#ffffff' : '#64748b';
+                  {statusOptions.map((op) => {
+                    const isSelected = formData.status === op.id;
                     return (
                       <div
                         key={op.id}
-                        onClick={() => handleSelectSemaforo(op.id)}
+                        onClick={() => setField('status', op.id)}
                         style={{
                           display: 'flex',
                           alignItems: 'center',
-                          gap: 10,
+                          gap: 11,
                           padding: '10px 12px',
-                          borderRadius: 4,
-                          background: isSelected ? '#f8fafc' : '#ffffff',
-                          border: `1.5px solid ${isSelected ? '#0c2340' : '#e2e8f0'}`,
+                          borderRadius: 2,
+                          background: isSelected ? '#fafafa' : '#ffffff',
+                          border: `1px solid ${isSelected ? '#09090b' : '#e4e4e7'}`,
+                          borderLeft: isSelected ? '2px solid #09090b' : '1px solid #e4e4e7',
                           cursor: 'pointer',
                         }}
                       >
-                        <div style={{ width: 11, height: 11, borderRadius: '50%', background: statusDot, border: op.id === 'nadie_en_casa' ? '2px solid #334155' : 'none', flexShrink: 0 }} />
+                        <div
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: '50%',
+                            background: op.color,
+                            border: `1.5px solid ${op.border}`,
+                            flexShrink: 0,
+                          }}
+                        />
                         <div style={{ flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <span style={{ fontWeight: 600, fontSize: '0.84rem', color: '#0c2340' }}>
-                              {op.label}
-                            </span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 600, fontSize: '0.82rem', color: '#09090b' }}>{op.label}</span>
                             <span
                               style={{
-                                fontSize: '0.6rem',
-                                fontWeight: 600,
-                                padding: '1px 5px',
-                                borderRadius: 3,
-                                background: isSelected ? '#0c2340' : '#f1f5f9',
-                                color: isSelected ? '#ffffff' : '#64748b',
-                                textTransform: 'uppercase',
-                                letterSpacing: '0.04em',
+                                fontSize: '0.57rem',
+                                fontWeight: 700,
+                                padding: '1px 6px',
+                                borderRadius: 2,
+                                background: isSelected ? '#09090b' : '#f4f4f5',
+                                color: isSelected ? '#ffffff' : '#71717a',
+                                letterSpacing: '0.06em',
                               }}
                             >
                               {op.badgeText}
                             </span>
                           </div>
-                          <span style={{ fontSize: '0.7rem', color: '#64748b', display: 'block', marginTop: 1 }}>
+                          <span style={{ fontSize: '0.69rem', color: '#71717a', display: 'block', marginTop: 2 }}>
                             {op.sublabel}
                           </span>
                         </div>
-
                         <div
                           style={{
                             width: 16,
                             height: 16,
                             borderRadius: '50%',
-                            border: `1.5px solid ${isSelected ? '#0c2340' : '#cbd5e1'}`,
-                            background: isSelected ? '#0c2340' : 'transparent',
+                            border: `1.5px solid ${isSelected ? '#09090b' : '#d4d4d8'}`,
+                            background: isSelected ? '#09090b' : 'transparent',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
                             flexShrink: 0,
                           }}
                         >
-                          {isSelected && <Check size={10} color="#ffffff" strokeWidth={3} />}
+                          {isSelected && <Check size={9} color="#ffffff" strokeWidth={3.5} />}
                         </div>
                       </div>
                     );
@@ -1351,153 +1386,193 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Observaciones adicionales */}
-              <div>
+              <div style={{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 2, padding: '12px 14px' }}>
+                <label style={S.miniLabel}>Observaciones de cierre (Opcional)</label>
                 <input
-                  style={{ ...S.input, background: '#ffffff', border: '1px solid #cbd5e1', color: '#0c2340', height: 42, fontSize: '0.78rem', borderRadius: 4 }}
-                  placeholder="Observaciones técnicas y novedades territoriales (Opcional)"
+                  style={S.inputPlain}
+                  placeholder="Nota adicional o contexto relevante..."
                   value={formData.observaciones || ''}
                   onChange={(e) => setField('observaciones', e.target.value)}
                 />
               </div>
 
-              {config.gps && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '8px 12px',
-                    background: '#ffffff',
-                    border: '1px solid #cbd5e1',
-                    borderRadius: 4,
-                  }}
-                >
-                  <Navigation size={13} color="#475569" />
-                  <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600 }}>
-                    Georreferenciación satelital activa para el registro en mapa
-                  </span>
-                </div>
-              )}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '9px 12px',
+                  background: '#ffffff',
+                  border: '1px solid #e4e4e7',
+                  borderRadius: 2,
+                }}
+              >
+                <Navigation size={12} color="#09090b" />
+                <span style={{ fontSize: '0.71rem', color: '#3f3f46', fontWeight: 500 }}>
+                  {userCoords
+                    ? `Georreferencia lista: ${Number(userCoords.lat).toFixed(5)}, ${Number(userCoords.lng).toFixed(5)}`
+                    : 'Se adjuntará la ubicación GPS disponible al enviar'}
+                </span>
+              </div>
             </div>
 
-            {(() => {
-              const canSave = Boolean(formData.votaria_robles || formData.apoyo_robles);
-              return (
-                <button
-                  onClick={saveToLocal}
-                  disabled={!canSave || saving}
-                  style={{
-                    width: '100%',
-                    height: 48,
-                    borderRadius: 4,
-                    border: 'none',
-                    background: canSave ? '#0c2340' : '#cbd5e1',
-                    color: '#ffffff',
-                    fontWeight: 600,
-                    fontSize: '0.88rem',
-                    cursor: canSave && !saving ? 'pointer' : 'not-allowed',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                  }}
-                >
-                  {saving ? (
-                    <>
-                      <Zap size={16} /> Transmitiendo a Sala Situacional…
-                    </>
-                  ) : (
-                    <>
-                      <Send size={16} strokeWidth={2.2} /> ASENTAR REGISTRO EN BASE CENTRAL
-                    </>
-                  )}
-                </button>
-              );
-            })()}
-          </motion.div>
-        );
-
-      /* PASO 3 · CONFIRMACIÓN FORMAL DE REGISTRO */
-      case 3:
-        return (
-          <motion.div key="s3" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={{ ...S.hero, padding: '24px 20px', background: '#f8fafc' }}>
-            <div
+            <button
+              type="button"
+              onClick={() => submitCapture()}
+              disabled={!formData.status || saving}
+              className="btn-primary-hover"
               style={{
-                width: 54,
-                height: 54,
-                borderRadius: 4,
-                background: '#f1f5f9',
-                border: '1px solid #cbd5e1',
+                width: '100%',
+                height: 44,
+                borderRadius: 2,
+                border: `1px solid ${formData.status ? '#09090b' : '#e4e4e7'}`,
+                background: formData.status ? '#09090b' : '#e4e4e7',
+                color: formData.status ? '#ffffff' : '#a1a1aa',
+                fontWeight: 600,
+                fontSize: '0.81rem',
+                letterSpacing: '0.05em',
+                cursor: formData.status && !saving ? 'pointer' : 'not-allowed',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                margin: '20px auto 14px',
+                gap: 8,
+                marginTop: 10,
               }}
             >
-              <CheckCircle2 size={30} color="#0c2340" strokeWidth={2} />
+              {saving ? (
+                <>
+                  <Zap size={14} /> TRANSMITIENDO A ENSING…
+                </>
+              ) : (
+                <>
+                  <Send size={14} strokeWidth={2.2} /> ENVIAR REGISTRO EN TIEMPO REAL
+                </>
+              )}
+            </button>
+          </motion.div>
+        );
+
+      /* PASO 3 · CONFIRMACIÓN */
+      case 3: {
+        const rec = lastSavedRecord;
+        const stConf = statusConfig[rec?.status || 'seguimiento'];
+        const answeredCount = Object.values(rec?.answers || {}).filter((v) =>
+          Array.isArray(v) ? v.length > 0 : v !== '' && v !== null && v !== undefined
+        ).length;
+
+        return (
+          <motion.div key="s3" variants={pageVar} initial="hidden" animate="visible" exit="exit" style={S.hero}>
+            <div
+              style={{
+                width: 48,
+                height: 48,
+                borderRadius: 6,
+                background: '#ffffff',
+                border: '1px solid #e4e4e7',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                margin: '10px auto 12px',
+              }}
+            >
+              <CheckCircle2 size={24} color="#18181b" strokeWidth={2} />
             </div>
 
-            <h1 style={{ fontSize: '1.25rem', fontWeight: 600, color: '#0c2340', margin: '0 0 4px 0', letterSpacing: '-0.02em' }}>
-              Registro Territorial Asentado en Base Central
+            <h1 style={{ fontSize: '1.12rem', fontWeight: 700, color: '#09090b', margin: '0 0 4px' }}>
+              Registro Sincronizado
             </h1>
-            <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '0 0 16px 0', maxWidth: 320, textAlign: 'center' }}>
-              El registro censal y su georreferenciación han sido transmitidos a la Sala Situacional.
+            <p style={{ fontSize: '0.74rem', color: '#71717a', margin: '0 0 16px', maxWidth: 320, textAlign: 'center' }}>
+              Los datos fueron transmitidos en tiempo real al centro de control ENSING.
             </p>
 
-            {/* Ficha Resumen de Comprobante */}
             <div
               style={{
                 width: '100%',
                 background: '#ffffff',
-                border: '1px solid #cbd5e1',
-                borderRadius: 4,
+                border: '1px solid #eaecf0',
+                borderRadius: 6,
                 padding: '14px 16px',
                 marginBottom: 16,
                 textAlign: 'left',
-                boxSizing: 'border-box',
               }}
             >
-              <div style={{ fontSize: '0.65rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 8, paddingBottom: 6, borderBottom: '1px solid #f1f5f9' }}>
-                FOLIO DE REGISTRO TERRITORIAL OFICIAL
+              <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 10, paddingBottom: 7, borderBottom: '1px solid #e4e4e7' }}>
+                Comprobante de Captura · ENSING
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: 6 }}>
-                <span style={{ color: '#64748b' }}>Predio / Inmueble:</span>
-                <strong style={{ color: '#0c2340' }}>{formData.numero_medidor_casa ? `Medidor: ${formData.numero_medidor_casa}` : (formData.manzana ? `Manzana ${formData.manzana}` : 'Inmueble')}</strong>
+              <div style={S.receiptRow}>
+                <span style={{ color: '#71717a' }}>Referencia</span>
+                <strong style={{ color: '#09090b' }}>{rec?.referencia || 'Punto Registrado'}</strong>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: 6 }}>
-                <span style={{ color: '#64748b' }}>Polígono CPV:</span>
-                <strong style={{ color: '#0c2340' }}>{formData.manzana || 'No registrada'}</strong>
-              </div>
+              {rec?.zona && (
+                <div style={S.receiptRow}>
+                  <span style={{ color: '#71717a' }}>Zona / Sector</span>
+                  <strong style={{ color: '#27272a' }}>{rec.zona}</strong>
+                </div>
+              )}
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: 6 }}>
-                <span style={{ color: '#64748b' }}>Clasificación Electoral:</span>
-                <span style={{ fontWeight: 600, color: '#0c2340' }}>
-                  {formData.votaria_robles === 'voto_seguro' ? 'VERDE · Voto Seguro' : formData.votaria_robles === 'no_vota' ? 'ROJO · No Vota / Rechazo' : formData.votaria_robles === 'nadie_en_casa' ? 'BLANCO · Sin Respuesta' : formData.votaria_robles === 'no_trabajable' ? 'PLOMO · No Trabajable' : 'AMARILLO · Indeciso'}
+              <div style={S.receiptRow}>
+                <span style={{ color: '#71717a' }}>Clasificación</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, color: '#09090b' }}>
+                  <span style={{ width: 7, height: 7, borderRadius: '50%', background: stConf?.color, border: `1.5px solid ${stConf?.border}` }} />
+                  {stConf?.label || rec?.status}
                 </span>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem' }}>
-                <span style={{ color: '#64748b' }}>Brigadista:</span>
-                <span style={{ color: '#475569', fontWeight: 600 }}>{config?.name || 'Brigadista Oficial'}</span>
+              <div style={S.receiptRow}>
+                <span style={{ color: '#71717a' }}>Preguntas respondidas</span>
+                <strong style={{ color: '#09090b', fontVariantNumeric: 'tabular-nums' }}>{answeredCount} / {activeQuestions.length}</strong>
               </div>
+
+              <div style={S.receiptRow}>
+                <span style={{ color: '#71717a' }}>Coordenadas GPS</span>
+                <span style={{ fontFamily: 'monospace', fontSize: '0.72rem', color: '#3f3f46' }}>
+                  {rec?.hasCoords ? `${Number(rec.lat).toFixed(5)}, ${Number(rec.lng).toFixed(5)}` : 'Sin señal GPS'}
+                </span>
+              </div>
+
+              <div style={{ ...S.receiptRow, marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
+                <span style={{ color: '#71717a' }}>Operador</span>
+                <span style={{ color: '#09090b', fontWeight: 600 }}>{config?.name || 'Operador ENSING'}</span>
+              </div>
+
+              {(() => {
+                const firstPhoto =
+                  rec?.photo_url ||
+                  Object.values(rec?.answers || {}).find((v) => isPhotoValue(v)) ||
+                  '';
+                if (!firstPhoto) return null;
+                return (
+                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #f4f4f5' }}>
+                    <span style={{ display: 'block', fontSize: '0.62rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.07em', marginBottom: 6 }}>
+                      Fotografía registrada
+                    </span>
+                    <img
+                      src={firstPhoto}
+                      alt="Evidencia capturada"
+                      style={{ width: '100%', maxHeight: 140, objectFit: 'cover', borderRadius: 4, border: '1px solid #e4e4e7', display: 'block' }}
+                    />
+                  </div>
+                );
+              })()}
             </div>
 
-            {/* Botones de Navegación Formales */}
             <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8 }}>
               <button
-                onClick={nextSurvey}
+                type="button"
+                onClick={handleStartCapture}
+                className="btn-primary-hover"
                 style={{
                   width: '100%',
-                  height: 46,
-                  borderRadius: 4,
-                  border: 'none',
-                  background: '#0c2340',
+                  height: 44,
+                  borderRadius: 2,
+                  border: '1px solid #09090b',
+                  background: '#09090b',
                   color: '#ffffff',
                   fontWeight: 600,
-                  fontSize: '0.86rem',
+                  fontSize: '0.81rem',
+                  letterSpacing: '0.05em',
                   cursor: 'pointer',
                   display: 'flex',
                   alignItems: 'center',
@@ -1505,21 +1580,23 @@ export default function App() {
                   gap: 8,
                 }}
               >
-                <FileText size={15} />
-                <span>REGISTRAR SIGUIENTE PREDIO</span>
+                <FileText size={14} />
+                <span>REGISTRAR NUEVO PUNTO</span>
               </button>
 
               <button
+                type="button"
                 onClick={goHome}
+                className="btn-secondary-hover"
                 style={{
                   width: '100%',
-                  height: 40,
-                  borderRadius: 4,
-                  border: '1px solid #cbd5e1',
+                  height: 38,
+                  borderRadius: 2,
+                  border: '1px solid #d4d4d8',
                   background: '#ffffff',
-                  color: '#475569',
+                  color: '#09090b',
                   fontWeight: 600,
-                  fontSize: '0.78rem',
+                  fontSize: '0.76rem',
                   cursor: 'pointer',
                   display: 'flex',
                   alignItems: 'center',
@@ -1527,21 +1604,23 @@ export default function App() {
                   gap: 6,
                 }}
               >
-                <RefreshCw size={13} />
-                <span>Retornar a Portada Operativa</span>
+                <RefreshCw size={12} />
+                <span>Volver al Inicio</span>
               </button>
 
               <button
-                onClick={exportData}
+                type="button"
+                onClick={exportDataCSV}
+                className="btn-secondary-hover"
                 style={{
                   width: '100%',
                   height: 36,
-                  borderRadius: 4,
-                  border: '1px solid #e2e8f0',
-                  background: '#f8fafc',
-                  color: '#64748b',
+                  borderRadius: 2,
+                  border: '1px solid #e4e4e7',
+                  background: '#fafafa',
+                  color: '#52525b',
                   fontWeight: 600,
-                  fontSize: '0.74rem',
+                  fontSize: '0.73rem',
                   cursor: 'pointer',
                   display: 'flex',
                   alignItems: 'center',
@@ -1549,12 +1628,13 @@ export default function App() {
                   gap: 6,
                 }}
               >
-                <Download size={13} />
-                <span>Exportar Registros Locales CSV ({total})</span>
+                <Download size={12} />
+                <span>Exportar CSV ({total})</span>
               </button>
             </div>
           </motion.div>
         );
+      }
 
       default:
         return null;
@@ -1563,57 +1643,128 @@ export default function App() {
 
   return (
     <ThemeCtx.Provider value={t}>
-      <div style={{ ...S.app, background: t.bgApp }}>
-        {/* Banner de Modo Prueba de Campo para Admin (Totalmente Blanco) */}
+      <div style={{ ...S.app, background: '#f9fafb' }}>
         {adminInFieldMode && (
           <div
             style={{
-              background: '#ffffff',
-              borderBottom: '1px solid #e2e8f0',
-              color: '#0c2340',
-              padding: '10px 16px',
+              background: '#f9fafb',
+              color: '#18181b',
+              padding: '7px 14px',
+              borderBottom: '1px solid #eaecf0',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              fontSize: '0.78rem',
+              fontSize: '0.71rem',
               fontWeight: 600,
               zIndex: 1000,
-              boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
+              flexShrink: 0,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-              <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#1f4d3a' }} />
-              <span style={{ color: '#0c2340' }}>Vista de Encuestador en Territorio (Administrador)</span>
-            </div>
+            <span style={{ letterSpacing: '0.04em', textTransform: 'uppercase', color: '#52525b' }}>Modo Prueba · Operador</span>
             <button
+              type="button"
               onClick={() => setAdminInFieldMode(false)}
+              className="btn-secondary-hover"
               style={{
-                background: '#f8fafc',
-                color: '#0c2340',
-                border: '1px solid #cbd5e1',
-                borderRadius: 6,
-                padding: '5px 12px',
+                background: '#ffffff',
+                color: '#18181b',
+                border: '1px solid #d4d4d8',
+                borderRadius: 4,
+                padding: '4px 10px',
                 fontWeight: 600,
-                fontSize: '0.74rem',
+                fontSize: '0.68rem',
                 cursor: 'pointer',
               }}
             >
-              Volver al Centro de Mando
+              Volver al Centro de Control
             </button>
           </div>
         )}
 
-        {/* Offline banner */}
+        {/* Barra Institucional Superior Blanca (Móvil / Operador) */}
+        <header
+          style={{
+            minHeight: 46,
+            padding: 'calc(6px + env(safe-area-inset-top, 0px)) 14px 6px',
+            background: '#ffffff',
+            color: '#18181b',
+            borderBottom: '1px solid #eaecf0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexShrink: 0,
+            zIndex: 100,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <img
+              src={BRAND.symbol}
+              onError={(e) => { e.currentTarget.src = BRAND.symbolFallback; }}
+              alt="ENSING"
+              style={{ width: 18, height: 18, objectFit: 'contain' }}
+            />
+            <span style={{ fontSize: '0.71rem', fontWeight: 700, letterSpacing: '0.13em', color: '#18181b' }}>
+              ENSING · CAMPO
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: '0.62rem',
+                fontWeight: 600,
+                letterSpacing: '0.07em',
+                color: '#52525b',
+              }}
+            >
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: isOnline ? '#16a34a' : '#a1a1aa' }} />
+              <span>{isOnline ? 'EN LÍNEA' : 'OFFLINE'}</span>
+              {total > 0 && <span style={{ color: '#71717a', fontVariantNumeric: 'tabular-nums' }}>· {total}</span>}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setShowAdmin(true)}
+              className="btn-secondary-hover"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                height: 28,
+                padding: '0 9px',
+                borderRadius: 4,
+                border: '1px solid #e4e4e7',
+                background: '#ffffff',
+                color: '#18181b',
+                fontSize: '0.68rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Settings size={12} color="#52525b" />
+              <span>Ajustes</span>
+            </button>
+          </div>
+        </header>
+
         <AnimatePresence>
           {!isOnline && (
-            <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} style={{ ...S.offlineBanner, background: t.offlineBg, color: t.offlineText }}>
-              <WifiOff size={14} />
-              <span>Modo Sin Conexión — las encuestas se guardan localmente</span>
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              style={S.offlineBanner}
+            >
+              <WifiOff size={13} />
+              <span>Sin conexión — sincronización pendiente</span>
             </motion.div>
           )}
         </AnimatePresence>
 
-        {/* Modal de Solicitud de Permiso de Ubicación para Encuestadores */}
+        {/* Modal permiso GPS (estándar editorial monocromático) */}
         <AnimatePresence>
           {showLocationPrompt && (
             <motion.div
@@ -1624,7 +1775,8 @@ export default function App() {
                 position: 'fixed',
                 inset: 0,
                 zIndex: 9999,
-                background: 'rgba(15, 23, 42, 0.75)',
+                background: 'rgba(24, 24, 27, 0.34)',
+                backdropFilter: 'blur(2px)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -1632,94 +1784,114 @@ export default function App() {
               }}
             >
               <motion.div
-                initial={{ scale: 0.95, y: 15 }}
-                animate={{ scale: 1, y: 0 }}
-                exit={{ scale: 0.95, y: 15 }}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 8 }}
+                transition={{ duration: 0.14 }}
                 style={{
                   background: '#ffffff',
-                  border: '1px solid #cbd5e1',
-                  borderRadius: 8,
-                  padding: '24px 22px',
-                  maxWidth: 390,
+                  border: '1px solid #e4e4e7',
+                  borderRadius: 6,
+                  padding: '22px 22px 20px',
+                  maxWidth: 380,
                   width: '100%',
-                  boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.1)',
-                  textAlign: 'center',
+                  maxHeight: '90dvh',
+                  overflowY: 'auto',
+                  boxShadow: '0 18px 40px rgba(0, 0, 0, 0.12)',
+                  textAlign: 'left',
                 }}
               >
-                <div
-                  style={{
-                    width: 48,
-                    height: 48,
-                    borderRadius: 6,
-                    background: '#f1f5f9',
-                    border: '1px solid #cbd5e1',
-                    color: '#0c2340',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    margin: '0 auto 14px',
-                  }}
-                >
-                  <Navigation size={22} color="#0c2340" />
+                <div style={{ fontSize: '0.59rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.12em', marginBottom: 6 }}>
+                  ENSING · Geolocalización
                 </div>
 
-                <h3 style={{ fontSize: '1.15rem', fontWeight: 600, color: '#0c2340', marginBottom: 6, letterSpacing: '-0.02em' }}>
-                  Activación de Ubicación Satelital GPS
+                <h3 style={{ fontSize: '1.02rem', fontWeight: 700, color: '#09090b', margin: '0 0 8px' }}>
+                  Activar Ubicación GPS
                 </h3>
 
-                <p style={{ fontSize: '0.82rem', color: '#475569', lineHeight: 1.5, marginBottom: 18 }}>
-                  El <strong>Centro de Mando Territorial</strong> requiere la señal satelital para georreferenciar las fichas censales y registrar la ruta de visita en el mapa de control.
+                <p style={{ fontSize: '0.78rem', color: '#52525b', lineHeight: 1.55, margin: '0 0 16px' }}>
+                  El sistema corporativo de <strong style={{ color: '#09090b' }}>ENSING</strong> requiere señal de geolocalización para registrar cada captura con exactitud en el mapa en tiempo real.
                 </p>
 
                 {geoError && (
                   <div
                     style={{
-                      background: '#fef2f2',
-                      border: '1px solid #d9b3b3',
-                      borderRadius: 8,
-                      padding: '8px 12px',
-                      fontSize: '0.76rem',
-                      color: '#b91c1c',
+                      background: '#fafafa',
+                      border: '1px solid #e4e4e7',
+                      borderLeft: '2px solid #09090b',
+                      borderRadius: 2,
+                      padding: '8px 11px',
+                      fontSize: '0.73rem',
+                      color: '#09090b',
                       marginBottom: 14,
-                      textAlign: 'left',
                     }}
                   >
                     {geoError}
                   </div>
                 )}
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                   <button
-                    onClick={requestLocationPermission}
+                    type="button"
+                    onClick={() => requestLocationPermission({ showFeedback: true })}
+                    className="btn-primary-hover"
                     style={{
-                      padding: '12px 16px',
-                      borderRadius: 8,
-                      border: 'none',
-                      background: '#0c2340',
+                      height: 40,
+                      borderRadius: 2,
+                      border: '1px solid #09090b',
+                      background: '#09090b',
                       color: '#ffffff',
-                      fontSize: '0.88rem',
+                      fontSize: '0.78rem',
+                      fontWeight: 600,
+                      letterSpacing: '0.03em',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 7,
+                    }}
+                  >
+                    <Navigation size={13} />
+                    <span>Permitir y Activar GPS</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowLocationPrompt(false);
+                      setShowLocationPicker(true);
+                    }}
+                    className="btn-secondary-hover"
+                    style={{
+                      height: 36,
+                      borderRadius: 2,
+                      border: '1px solid #d4d4d8',
+                      background: '#ffffff',
+                      color: '#09090b',
+                      fontSize: '0.76rem',
                       fontWeight: 600,
                       cursor: 'pointer',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      gap: 8,
+                      gap: 6,
                     }}
                   >
-                    <Navigation size={16} />
-                    <span>PERMITIR Y ACTIVAR GPS</span>
+                    <MapPin size={13} />
+                    <span>Ubicar manualmente en el mapa</span>
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => setShowLocationPrompt(false)}
                     style={{
-                      padding: '10px 14px',
-                      borderRadius: 8,
-                      border: '1px solid #cbd5e1',
-                      background: '#ffffff',
-                      color: '#64748b',
-                      fontSize: '0.8rem',
-                      fontWeight: 600,
+                      height: 32,
+                      borderRadius: 2,
+                      border: 'none',
+                      background: 'transparent',
+                      color: '#71717a',
+                      fontSize: '0.72rem',
+                      fontWeight: 500,
                       cursor: 'pointer',
                     }}
                   >
@@ -1731,107 +1903,209 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {/* Online badge formal */}
-        {isOnline && (
-          <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3 }} style={S.badge}>
-            <div style={{ width: 7, height: 7, borderRadius: '50%', background: '#15803d', flexShrink: 0 }} />
-            <span style={{ color: '#334155', fontWeight: 600 }}>EN LÍNEA</span>
-            {total > 0 && <span style={S.badgePill}>{total}</span>}
-          </motion.div>
-        )}
-
-        {/* Content */}
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
           <AnimatePresence mode="wait">{renderStep()}</AnimatePresence>
         </div>
 
-        {/* Footer */}
+        {/* Footer durante captura */}
         <AnimatePresence>
           {isInSurvey && (
-            <motion.div initial={{ y: 60, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 60, opacity: 0 }} transition={{ duration: 0.27 }} style={{ ...S.footer, background: t.footerBg, borderTop: `1px solid ${t.border}` }}>
-              <div style={{ ...S.progressTrack, background: t.border }}>
-                <motion.div animate={{ width: `${(step / TOTAL_STEPS) * 100}%` }} transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }} style={S.progressFill} />
+            <motion.div
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              style={S.footer}
+            >
+              <div style={S.progressTrack}>
+                <motion.div
+                  animate={{ width: `${(step / TOTAL_STEPS) * 100}%` }}
+                  transition={{ duration: 0.35 }}
+                  style={S.progressFill}
+                />
               </div>
               <div style={S.footerRow}>
-                <button onClick={handleBack} style={{ ...S.btnBack, color: t.textMuted }} className="btn-back-hover">
-                  <ArrowLeft size={14} strokeWidth={2.5} /> Atrás
+                <button type="button" onClick={() => setStep((s) => s - 1)} style={S.btnBack} className="btn-back-hover">
+                  <ArrowLeft size={13} strokeWidth={2.4} /> Atrás
                 </button>
                 <StepDots current={step} total={TOTAL_STEPS} />
-                <span style={S.footerBrand}>BRIGADA RENOVACIÓN (pap)</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 10, fontWeight: 700, letterSpacing: '0.1em', color: '#09090b' }}>
+                  <img
+                    src={BRAND.symbol}
+                    onError={(e) => { e.currentTarget.src = BRAND.symbolFallback; }}
+                    alt=""
+                    style={{ width: 13, height: 13, objectFit: 'contain' }}
+                  />
+                  ENSING
+                </span>
               </div>
             </motion.div>
           )}
         </AnimatePresence>
 
-        {/* Admin panel */}
         <AnimatePresence>
           {showAdmin && (
             <AdminPanel
               surveys={surveys}
               config={config}
+              formConfig={formConfig}
               onClose={() => setShowAdmin(false)}
-              onExport={exportData}
-              onClearAll={() => persistSurveys([])}
+              onExport={exportDataCSV}
+              onClearAll={() => setSurveys([])}
               onUpdateConfig={persistConfig}
-              darkMode={darkMode}
-              onToggleDark={toggleDark}
               onSyncPending={syncPending}
+              onRefreshForm={refreshFormSchema}
               onLogout={() => persistConfig({ ...config, loggedIn: false })}
               theme={t}
             />
           )}
         </AnimatePresence>
+
+        {showLocationPicker && (
+          <LocationPickerModal
+            initialCoords={userCoords}
+            onConfirm={handleManualCoordsConfirm}
+            onClose={() => setShowLocationPicker(false)}
+          />
+        )}
       </div>
     </ThemeCtx.Provider>
   );
 }
 
-/* ════════════════════════════════════════════════════════════════════
-   STYLES
-════════════════════════════════════════════════════════════════════ */
 const S = {
-  app: { display: 'flex', flexDirection: 'column', flex: 1, position: 'relative', height: '100%', overflow: 'hidden', background: '#f8fafc' },
-  offlineBanner: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: '0.78rem', fontWeight: 600, padding: '9px 16px', overflow: 'hidden', background: '#334155', color: '#ffffff' },
-  badge: { position: 'absolute', top: 14, right: 14, display: 'flex', alignItems: 'center', gap: 6, padding: '5px 12px', borderRadius: 8, fontSize: 10, fontWeight: 600, letterSpacing: '0.04em', zIndex: 50, background: '#ffffff', border: '1px solid #cbd5e1', color: '#334155', boxShadow: '0 1px 3px rgba(0,0,0,0.05)' },
-  badgePill: { background: '#0c2340', color: '#fff', borderRadius: 4, padding: '1px 6px', fontSize: 10, fontWeight: 600 },
-  adminBtn: { position: 'absolute', top: 14, left: 14, display: 'flex', alignItems: 'center', gap: 5, borderRadius: 8, padding: '6px 12px', cursor: 'pointer', zIndex: 50, background: '#ffffff', border: '1px solid #cbd5e1', color: '#475569', fontSize: '0.75rem', fontWeight: 600 },
-  adminCount: { background: '#0c2340', color: '#fff', borderRadius: 4, padding: '1px 5px', fontSize: 10, fontWeight: 600 },
-  metaStrip: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', borderRadius: 6, marginBottom: 10, width: '100%', zIndex: 1, background: '#ffffff', border: '1px solid #e2e8f0' },
-  hero: { display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', flex: 1, padding: '16px 20px 24px', textAlign: 'center', position: 'relative', overflow: 'hidden', background: '#f8fafc' },
-  orbRed: { display: 'none' },
-  orbBlue: { display: 'none' },
-  photoWrap: { position: 'relative', marginBottom: 14, zIndex: 1 },
-  photoGlow: { display: 'none' },
-  photoBadge: { position: 'absolute', bottom: -10, left: '50%', transform: 'translateX(-50%)', display: 'flex', alignItems: 'center', gap: 5, background: '#ffffff', borderRadius: 6, padding: '3px 10px', fontSize: 10, fontWeight: 600, color: '#334155', letterSpacing: '0.04em', border: '1px solid #cbd5e1', whiteSpace: 'nowrap', zIndex: 2 },
-  nameTag: { marginTop: 12, marginBottom: 4, fontSize: '0.75rem', fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#64748b', zIndex: 1 },
-  heroTitle: { fontWeight: 600, fontSize: '1.35rem', letterSpacing: '-0.02em', lineHeight: 1.25, marginBottom: 6, zIndex: 1, color: '#0c2340' },
-  gradientRed: { color: '#0c2340' },
-  heroSub: { fontSize: '0.82rem', lineHeight: 1.5, marginBottom: 16, maxWidth: 300, zIndex: 1, color: '#475569' },
-  statsRow: { display: 'flex', width: '100%', marginTop: 12, borderRadius: 6, overflow: 'hidden', zIndex: 1, background: '#ffffff', border: '1px solid #e2e8f0' },
-  statItem: { flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, padding: '10px 6px', borderRight: '1px solid #f1f5f9' },
-  statVal: { fontSize: '0.92rem', fontWeight: 600, color: '#0c2340' },
-  statLabel: { fontSize: '0.62rem', fontWeight: 600, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em' },
-  btnCTA: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, width: '100%', height: 48, borderRadius: 6, border: 'none', background: '#0c2340', color: '#ffffff', fontWeight: 600, fontSize: '0.92rem', cursor: 'pointer', boxShadow: '0 2px 6px rgba(15,23,42,0.15)' },
-  btnIconWrap: { width: 28, height: 28, borderRadius: 6, background: 'rgba(255,255,255,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center' },
-  page: { display: 'flex', flexDirection: 'column', flex: 1, padding: '56px 20px 14px', overflowY: 'auto', background: '#f8fafc' },
-  pageHeader: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 },
-  stepIcon: { width: 38, height: 38, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, background: '#f1f5f9', border: '1px solid #cbd5e1', color: '#0c2340' },
-  pageTitle: { fontWeight: 600, fontSize: '1.25rem', letterSpacing: '-0.02em', margin: 0, color: '#0c2340' },
-  label: { fontWeight: 600, fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.08em', color: '#64748b', marginBottom: 6 },
-  scrollList: { overflowY: 'auto', maxHeight: 244, paddingRight: 4, marginBottom: 6, display: 'flex', flexDirection: 'column', gap: 6 },
-  option: { display: 'flex', alignItems: 'center', gap: 10, borderRadius: 6, padding: '11px 14px', cursor: 'pointer', fontWeight: 600, fontSize: '0.86rem', border: '1px solid #e2e8f0', background: '#ffffff', color: '#1e293b' },
-  optionProb: { display: 'flex', alignItems: 'center', gap: 10, borderRadius: 6, padding: '11px 14px', cursor: 'pointer', fontWeight: 600, fontSize: '0.86rem', border: '1px solid #e2e8f0', background: '#ffffff', color: '#1e293b' },
-  probIcon: { width: 32, height: 32, borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, background: '#f1f5f9' },
-  inputWrap: { position: 'relative', width: '100%' },
-  inputIcon: { position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' },
-  input: { width: '100%', height: 46, padding: '0 16px 0 42px', borderRadius: 6, fontSize: '0.88rem', outline: 'none', fontFamily: 'inherit', boxSizing: 'border-box', display: 'block', border: '1.5px solid #cbd5e1', background: '#ffffff', color: '#0c2340' },
-  btnPill: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, width: '100%', height: 48, marginTop: 8, borderRadius: 6, border: 'none', background: '#0c2340', color: '#fff', fontWeight: 600, fontSize: '0.9rem', cursor: 'pointer', boxShadow: '0 2px 6px rgba(15,23,42,0.15)' },
-  btnSecondary: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, width: '100%', height: 42, borderRadius: 6, border: '1px solid #cbd5e1', background: '#ffffff', color: '#475569', fontWeight: 600, fontSize: '0.82rem', cursor: 'pointer' },
-  successCircle: { width: 72, height: 72, borderRadius: 8, background: '#f1f5f9', border: '1.5px solid #cbd5e1', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16, zIndex: 1 },
-  footer: { padding: '10px 20px calc(14px + env(safe-area-inset-bottom, 0px))', background: '#ffffff', borderTop: '1px solid #e2e8f0' },
-  progressTrack: { height: 4, borderRadius: 4, overflow: 'hidden', marginBottom: 10, background: '#e2e8f0' },
-  progressFill: { height: '100%', background: '#0c2340', borderRadius: 4 },
-  footerRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
-  btnBack: { display: 'flex', alignItems: 'center', gap: 5, background: 'none', border: 'none', cursor: 'pointer', fontSize: 11, fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase', padding: '6px 0', color: '#475569' },
-  footerBrand: { fontSize: 9, fontWeight: 600, letterSpacing: '0.12em', color: '#94a3b8' },
+  app: {
+    display: 'flex',
+    flexDirection: 'column',
+    flex: 1,
+    position: 'relative',
+    height: '100%',
+    overflow: 'hidden',
+    background: '#f9fafb',
+  },
+  offlineBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    fontSize: '0.72rem',
+    fontWeight: 600,
+    padding: '7px 14px',
+    background: '#f4f4f5',
+    borderBottom: '1px solid #e4e4e7',
+    color: '#18181b',
+    flexShrink: 0,
+  },
+  hero: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    flex: 1,
+    padding: '16px 14px calc(24px + env(safe-area-inset-bottom, 0px))',
+    textAlign: 'center',
+    position: 'relative',
+    overflowY: 'auto',
+    background: '#f9fafb',
+  },
+  page: {
+    display: 'flex',
+    flexDirection: 'column',
+    flex: 1,
+    padding: '12px 14px 12px',
+    overflow: 'hidden',
+    background: '#f9fafb',
+  },
+  pageHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 11,
+  },
+  stepIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: 4,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    background: '#ffffff',
+    border: '1px solid #e4e4e7',
+  },
+  pageTitle: {
+    fontWeight: 700,
+    fontSize: '0.98rem',
+    margin: 0,
+    color: '#09090b',
+  },
+  miniLabel: {
+    display: 'block',
+    fontSize: '0.61rem',
+    fontWeight: 700,
+    color: '#52525b',
+    marginBottom: 5,
+    textTransform: 'uppercase',
+    letterSpacing: '0.07em',
+  },
+  inputPlain: {
+    width: '100%',
+    height: 38,
+    padding: '0 11px',
+    borderRadius: 2,
+    fontSize: '0.82rem',
+    outline: 'none',
+    fontFamily: 'inherit',
+    boxSizing: 'border-box',
+    display: 'block',
+    border: '1px solid #d4d4d8',
+    background: '#ffffff',
+    color: '#09090b',
+  },
+  receiptRow: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 10,
+    fontSize: '0.76rem',
+    marginBottom: 7,
+    paddingBottom: 7,
+    borderBottom: '1px solid #f4f4f5',
+  },
+  footer: {
+    padding: '10px 16px calc(12px + env(safe-area-inset-bottom, 0px))',
+    background: '#ffffff',
+    borderTop: '1px solid #e4e4e7',
+  },
+  progressTrack: {
+    height: 2,
+    borderRadius: 1,
+    overflow: 'hidden',
+    marginBottom: 9,
+    background: '#e4e4e7',
+  },
+  progressFill: {
+    height: '100%',
+    background: '#09090b',
+    borderRadius: 1,
+  },
+  footerRow: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  btnBack: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 5,
+    background: 'none',
+    border: 'none',
+    cursor: 'pointer',
+    fontSize: 10.5,
+    fontWeight: 700,
+    letterSpacing: '0.07em',
+    textTransform: 'uppercase',
+    padding: '5px 0',
+    color: '#52525b',
+  },
 };

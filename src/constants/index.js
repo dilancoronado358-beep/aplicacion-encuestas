@@ -1,112 +1,251 @@
-export const PARROQUIAS = [
-  { name: "San Gabriel (Centro)",       emoji: "" },
-  { name: "Cristóbal Colón",            emoji: "" },
-  { name: "Chitán de los Navarretes",   emoji: "" },
-  { name: "Fernández Salvador",         emoji: "" },
-  { name: "La Paz",                     emoji: "" },
-  { name: "Piartal",                    emoji: "" },
-  { name: "Otra (Especificar)",         emoji: "" },
+export const BRAND = {
+  name: 'ENSING',
+  tagline: 'Growth Partner · Toma de Datos en Tiempo Real',
+  shortTag: 'ENSING · REALTIME',
+  logo: '/ensing-logo.png',
+  logoFallback: 'https://res.cloudinary.com/jellvthl/image/upload/v1796088052/ChatGPT_Image_10_ago_2026_23_27_17_1.png',
+  symbol: '/ensing-symbol.png',
+  symbolFallback: 'https://res.cloudinary.com/jellvthl/image/upload/v1796088189/ChatGPT_Image_9_ago_2026_08_49_19_p.m._1.png',
+};
+
+export const QUESTION_TYPES = [
+  { id: 'single_choice', label: 'Selección única', description: 'El operador selecciona una única respuesta' },
+  { id: 'multi_choice', label: 'Selección múltiple', description: 'Permite marcar varias opciones simultáneas' },
+  { id: 'yes_no', label: 'Sí / No', description: 'Respuesta binaria rápida de un toque' },
+  { id: 'scale', label: 'Escala (1 a 5)', description: 'Calificación de nivel o satisfacción' },
+  { id: 'text', label: 'Texto corto', description: 'Nombre, código, referencia o dato breve' },
+  { id: 'textarea', label: 'Texto largo', description: 'Observaciones o comentarios detallados' },
+  { id: 'number', label: 'Numérico', description: 'Cantidades, conteos o indicadores numéricos' },
+  { id: 'date', label: 'Fecha', description: 'Selector de fecha calendario' },
+  { id: 'photo', label: 'Fotografía / Evidencia', description: 'Tomar foto con cámara o subir imagen desde galería' },
 ];
 
-export const CANDIDATOS = [
-  { name: "Dr. Fabián Robles", color: "#10b981", party: "Renovación Montufareña", isFav: true },
-  { name: "Indeciso / No sabe", color: "#f59e0b", isNeutral: true },
-  { name: "No vota / En blanco", color: "#ef4444", isNeutral: true },
+export const STATUS_COLOR_PRESETS = [
+  '#15803d',
+  '#d97706',
+  '#dc2626',
+  '#ffffff',
+  '#737373',
+  '#0a0a0a',
+  '#2563eb',
+  '#7c3aed',
+  '#0f766e',
 ];
 
-// Opciones de respuesta para la pregunta principal: ¿Votaría por Fabián Robles?
-export const OPCIONES_VOTO_ROBLES = [
+export const STATUS_KEYS = ['positivo', 'seguimiento', 'negativo', 'ausente', 'no_aplica'];
+
+export const DEFAULT_CLASSIFICATIONS = [
   {
-    id: 'voto_seguro',
-    label: 'Voto Seguro',
-    sublabel: 'Respaldo firme y comprometido con el proyecto del Dr. Fabián Robles',
-    color: '#10b981',
-    border: '#059669',
-    bg: '#ecfdf5',
-    emoji: '',
-    badgeText: 'RESPALDO CONFIRMADO'
+    id: 'positivo',
+    label: 'Favorable / Confirmado',
+    sublabel: 'Registro validado con respuesta positiva o confirmación efectiva',
+    badgeText: 'CONFIRMADO',
+    color: '#15803d',
+    visible: true,
   },
   {
-    id: 'indeciso',
-    label: 'Indeciso / Por Definir',
-    sublabel: 'Ciudadano receptivo en proceso de evaluación de propuestas',
-    color: '#f59e0b',
-    border: '#d97706',
-    bg: '#fffbeb',
-    emoji: '',
-    badgeText: 'EN EVALUACIÓN'
+    id: 'seguimiento',
+    label: 'En Seguimiento',
+    sublabel: 'Caso en evaluación que requiere validación o contacto posterior',
+    badgeText: 'SEGUIMIENTO',
+    color: '#d97706',
+    visible: true,
   },
   {
-    id: 'no_vota',
-    label: 'No Vota / Sin Afinidad',
-    sublabel: 'Manifiesta no apoyar o solicita no realizar visitas de seguimiento',
-    color: '#ef4444',
-    border: '#dc2626',
-    bg: '#fef2f2',
-    emoji: '',
-    badgeText: 'SIN AFINIDAD'
+    id: 'negativo',
+    label: 'Sin Interés / Crítico',
+    sublabel: 'Respuesta negativa, rechazo o alerta detectada en el punto',
+    badgeText: 'CRÍTICO',
+    color: '#dc2626',
+    visible: true,
   },
   {
-    id: 'nadie_en_casa',
-    label: 'Sin Respuesta en Domicilio',
-    sublabel: 'Inmueble cerrado o sin ocupantes al momento del barrido territorial',
+    id: 'ausente',
+    label: 'Sin Respuesta / Ausente',
+    sublabel: 'No se encontró contacto disponible al momento del levantamiento',
+    badgeText: 'AUSENTE',
     color: '#ffffff',
-    border: '#334155',
-    bg: '#ffffff',
-    emoji: '',
-    badgeText: 'AUSENTE'
+    visible: true,
   },
   {
-    id: 'no_trabajable',
-    label: 'Predio No Trabajable',
-    sublabel: 'Lote baldío, comercio cerrado o zona deshabitada',
-    color: '#64748b',
-    border: '#334155',
-    bg: '#f1f5f9',
-    emoji: '',
-    badgeText: 'NO TRABAJABLE'
+    id: 'no_aplica',
+    label: 'No Aplica / Inaccesible',
+    sublabel: 'Ubicación cerrada, sin actividad o fuera del alcance del estudio',
+    badgeText: 'NO APLICA',
+    color: '#737373',
+    visible: true,
   },
 ];
 
-export const PROBLEMAS_COMUNES = [
-  'Agua Potable y Alcantarillado',
-  'Seguridad Ciudadana y Vigilancia',
-  'Vialidad, Vías Rurales y Adoquinado',
-  'Alumbrado Público',
-  'Salud y Dispensarios Médicos',
-  'Apoyo al Agro y Ganadería',
-  'Empleo y Reactivación Económica',
-  'Recolección de Basura y Limpieza',
-  'Espacios Verdes, Parques y Recreación',
-];
+const isLightHex = (hex = '') => {
+  const clean = String(hex).replace('#', '').trim();
+  if (clean.length !== 6) return false;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 > 210;
+};
 
-// Opciones de respuesta para: ¿Contamos con su apoyo?
-export const OPCIONES_APOYO = [
-  { id: 'si', label: 'Sí, respalda la candidatura', emoji: '', color: '#10b981', semaforo: 'voto_seguro' },
-  { id: 'tal_vez', label: 'Indeciso / En evaluación', emoji: '', color: '#f59e0b', semaforo: 'indeciso' },
-  { id: 'no', label: 'No respalda la candidatura', emoji: '', color: '#ef4444', semaforo: 'no_vota' },
-];
+export const enrichClassification = (item = {}) => {
+  const color = item.color || '#0a0a0a';
+  const light = isLightHex(color);
+  const label = (item.label || item.defaultLabel || item.id || 'Estado').trim();
+  const badgeText =
+    (item.badgeText && item.badgeText.trim()) ||
+    label.split(/[\s/]+/)[0].toUpperCase().slice(0, 14);
 
-// Problemas más importantes para la próxima administración municipal
-export const PROBLEMAS_MUNICIPALES_PRIORITARIOS = [
-  'Agua Potable y Alcantarillado',
-  'Seguridad Ciudadana y Vigilancia',
-  'Vialidad, Vías Rurales y Adoquinado',
-  'Alumbrado Público y Mantenimiento',
-  'Salud y Dispensarios Médicos Barriales',
-  'Fomento Productivo, Agro y Ganadería',
-  'Generación de Empleo y Emprendimiento Local',
-  'Recolección de Basura y Gestión Ambiental',
-  'Espacios Verdes, Parques y Deporte',
-  'Otro (especificar)',
-];
+  return {
+    id: String(item.id || `st_${Date.now()}`),
+    label,
+    defaultLabel: label,
+    sublabel: item.sublabel || '',
+    badgeText,
+    color,
+    border: light ? '#262626' : color,
+    bg: light ? '#fafafa' : '#f8fafc',
+    text: light ? '#262626' : color,
+    visible: item.visible !== false,
+  };
+};
 
-// Opciones de respuesta para: ¿Podemos regresar a seguirle contando la propuesta del Dr. Fabián Robles?
-export const OPCIONES_REGRESAR = [
-  { id: 'si', label: 'Sí, autoriza visita de seguimiento', emoji: '', color: '#10b981', semaforo: 'voto_seguro' },
-  { id: 'quizas', label: 'Por definir / Posible segunda visita', emoji: '', color: '#f59e0b', semaforo: 'indeciso' },
-  { id: 'no', label: 'No autoriza nuevas visitas', emoji: '', color: '#ef4444', semaforo: 'no_vota' },
-];
+export const BASE_STATUS_META = DEFAULT_CLASSIFICATIONS.reduce((acc, item) => {
+  acc[item.id] = enrichClassification(item);
+  return acc;
+}, {});
+
+export const normalizeStatusKey = (raw) => {
+  if (!raw) return 'seguimiento';
+  const clean = String(raw).trim();
+  const lower = clean.toLowerCase();
+  const legacyMap = {
+    voto_seguro: 'positivo',
+    positivo: 'positivo',
+    indeciso: 'seguimiento',
+    seguimiento: 'seguimiento',
+    no_vota: 'negativo',
+    negativo: 'negativo',
+    nadie_en_casa: 'ausente',
+    ausente: 'ausente',
+    no_trabajable: 'no_aplica',
+    no_aplica: 'no_aplica',
+  };
+  return legacyMap[lower] || clean;
+};
+
+/**
+ * Devuelve la lista ordenada de clasificaciones configuradas por el administrador.
+ * Compatible tanto con formConfig completo como con objetos legacy statusLabels.
+ */
+export const getClassificationsList = (formConfigOrLabels = null, { includeHidden = false } = {}) => {
+  let rawList = [];
+
+  if (formConfigOrLabels && Array.isArray(formConfigOrLabels.classifications) && formConfigOrLabels.classifications.length > 0) {
+    rawList = formConfigOrLabels.classifications;
+  } else {
+    const customLabels =
+      formConfigOrLabels && formConfigOrLabels.statusLabels
+        ? formConfigOrLabels.statusLabels
+        : (formConfigOrLabels && typeof formConfigOrLabels === 'object' ? formConfigOrLabels : {});
+
+    rawList = DEFAULT_CLASSIFICATIONS.map((item) => ({
+      ...item,
+      label: (customLabels && customLabels[item.id] && String(customLabels[item.id]).trim()) || item.label,
+    }));
+  }
+
+  const enriched = rawList.map(enrichClassification);
+  return includeHidden ? enriched : enriched.filter((c) => c.visible !== false);
+};
+
+/**
+ * Mapa { [id]: enrichedClassification } incluyendo estados ocultos y heredados para renderizar registros históricos.
+ */
+export const getStatusConfig = (formConfigOrLabels = null) => {
+  const map = { ...BASE_STATUS_META };
+  const all = getClassificationsList(formConfigOrLabels, { includeHidden: true });
+  all.forEach((item) => {
+    map[item.id] = item;
+  });
+  return map;
+};
+
+export const getStatusOptions = (formConfigOrLabels = null) => {
+  return getClassificationsList(formConfigOrLabels, { includeHidden: false });
+};
+
+export const DEFAULT_FORM_CONFIG = {
+  version: 3,
+  projectName: 'Toma de Datos en Tiempo Real · ENSING',
+  projectDescription: 'Levantamiento georreferenciado de campo administrado dinámicamente desde el centro de control ENSING.',
+  classificationTitle: 'Clasificación · ENSING',
+  showMapLegend: true,
+  showLiveOperatorInLegend: true,
+  updatedAt: null,
+  classifications: DEFAULT_CLASSIFICATIONS.map((c) => ({ ...c })),
+  statusLabels: {
+    positivo: 'Favorable / Confirmado',
+    seguimiento: 'En Seguimiento',
+    negativo: 'Sin Interés / Crítico',
+    ausente: 'Sin Respuesta / Ausente',
+    no_aplica: 'No Aplica / Inaccesible',
+  },
+  questions: [
+    {
+      id: 'q_contacto',
+      label: 'Nombre del contacto, empresa o referencia',
+      type: 'text',
+      required: false,
+      placeholder: 'Ej. Nombre del entrevistado o establecimiento...',
+      active: true,
+    },
+    {
+      id: 'q_categorias',
+      label: 'Variables o necesidades prioritarias detectadas',
+      type: 'multi_choice',
+      required: true,
+      maxSelect: 3,
+      options: [
+        'Crecimiento Comercial',
+        'Digitalización y Procesos',
+        'Calidad de Servicio',
+        'Infraestructura y Operación',
+        'Soporte Técnico',
+        'Otro',
+      ],
+      active: true,
+    },
+    {
+      id: 'q_interes',
+      label: 'Nivel de receptividad / interés registrado',
+      type: 'single_choice',
+      required: true,
+      options: ['Alto', 'Medio', 'Bajo', 'No aplica'],
+      active: true,
+    },
+    {
+      id: 'q_seguimiento',
+      label: '¿Autoriza contacto o visita de seguimiento?',
+      type: 'yes_no',
+      required: false,
+      active: true,
+    },
+    {
+      id: 'q_calificacion',
+      label: 'Evaluación general del punto (1 a 5)',
+      type: 'scale',
+      required: false,
+      active: true,
+    },
+    {
+      id: 'q_observaciones',
+      label: 'Observaciones técnicas de campo',
+      type: 'textarea',
+      required: false,
+      placeholder: 'Notas adicionales, hallazgos relevantes o detalles de la visita...',
+      active: true,
+    },
+  ],
+};
 
 export const TOTAL_STEPS = 2;
 
@@ -120,64 +259,40 @@ export const getLocalDatetimeString = () => {
   return `${year}-${month}-${day}T${hours}:${minutes}`;
 };
 
-// Valores iniciales de la encuesta actualizada
-export const BLANK = {
-  fecha: '',
-  nombre: '',
-  manzana: '',
-  numero_medidor_casa: '',
-  descripcion_casa: '',
-  problemas: [],
-  problemas_otro: '',
-  // Nuevas preguntas ligadas a semaforización:
-  apoyo_robles: '', // 'si' | 'tal_vez' | 'no'
-  problema_prioritario: '',
-  problema_prioritario_otro: '',
-  podemos_regresar: '', // 'si' | 'quizas' | 'no'
-  votaria_robles: '', // 'voto_seguro' | 'indeciso' | 'no_vota' | 'nadie_en_casa' | 'no_trabajable'
-  parroquia: 'San Gabriel (Centro)',
+export const createBlankCapture = () => ({
+  fecha: getLocalDatetimeString(),
+  referencia: '',
+  zona: '',
+  status: '',
+  answers: {},
+  photo_url: '',
   observaciones: '',
-};
+});
 
-export const LIGHT = {
+export const ENSING_THEME = {
   bg: '#ffffff',
-  bgSurface: '#f8fafc',
-  bgApp: '#f8fafc',
-  text: '#0c2340',
-  textSec: '#475569',
-  textMuted: '#64748b',
-  border: '#e2e8f0',
+  bgApp: '#f5f5f5',
+  bgSurface: '#fafafa',
+  bgElevated: '#ffffff',
+  bgInput: '#ffffff',
+  text: '#0a0a0a',
+  textSec: '#404040',
+  textMuted: '#737373',
+  border: '#e5e5e5',
+  borderStrong: '#d4d4d4',
+  accent: '#0a0a0a',
+  accentBright: '#262626',
+  accentDeep: '#000000',
+  accentSoft: '#f5f5f5',
+  accentBorder: '#0a0a0a',
   footerBg: '#ffffff',
-  ratingBg: '#f8fafc',
-  ratingBd: '#e2e8f0',
-  tipBg: '#f8fafc',
-  tipBd: '#e2e8f0',
   adminSheet: '#ffffff',
   statCardBg: '#ffffff',
-  badgeBg: '#f1f5f9',
-  offlineBg: '#ffffff',
-  offlineText: '#0c2340',
-  tabBg: '#f8fafc',
+  badgeBg: '#f5f5f5',
+  offlineBg: '#171717',
+  offlineText: '#ffffff',
+  tabBg: '#f5f5f5',
 };
 
-export const DARK = {
-  bg: '#ffffff',
-  bgSurface: '#f8fafc',
-  bgApp: '#f8fafc',
-  text: '#0c2340',
-  textSec: '#475569',
-  textMuted: '#64748b',
-  border: '#e2e8f0',
-  footerBg: '#ffffff',
-  ratingBg: '#f8fafc',
-  ratingBd: '#e2e8f0',
-  tipBg: '#f8fafc',
-  tipBd: '#e2e8f0',
-  adminSheet: '#ffffff',
-  statCardBg: '#ffffff',
-  badgeBg: '#f1f5f9',
-  offlineBg: '#ffffff',
-  offlineText: '#0c2340',
-  tabBg: '#f8fafc',
-};
-
+export const LIGHT = ENSING_THEME;
+export const DARK = ENSING_THEME;

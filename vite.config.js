@@ -15,12 +15,12 @@ export default defineConfig({
         clientsClaim: true,
         skipWaiting: true
       },
-      includeAssets: ['favicon.svg', 'pwa-192x192.png', 'pwa-512x512.png'],
+      includeAssets: ['ensing-logo.png', 'ensing-symbol.png', 'pwa-192x192.png', 'pwa-512x512.png'],
       manifest: {
-        name: 'BRIGADA RENOVACIÓN',
-        short_name: 'BRIGADA',
-        description: 'Aplicación oficial de brigada y monitoreo territorial Montúfar 2026',
-        theme_color: '#0c2340',
+        name: 'ENSING · Toma de Datos en Tiempo Real',
+        short_name: 'ENSING',
+        description: 'Plataforma ENSING para toma de datos georreferenciados y análisis en tiempo real',
+        theme_color: '#0a0a0a',
         background_color: '#ffffff',
         display: 'standalone',
         orientation: 'portrait',

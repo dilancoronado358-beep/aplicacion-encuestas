@@ -1,5 +1,3 @@
-import defaultManzanasGeoJSON from '../data/manzanas_san_gabriel.json';
-
 /**
  * Determina si un punto [x=lng, y=lat] está dentro de un anillo de coordenadas
  */
@@ -9,8 +7,9 @@ function isPointInRing(point, ring) {
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     const [xi, yi] = ring[i];
     const [xj, yj] = ring[j];
-    const intersect = ((yi > y) !== (yj > y)) &&
-      (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi);
+    const intersect =
+      yi > y !== yj > y &&
+      x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
     if (intersect) inside = !inside;
   }
   return inside;
@@ -21,51 +20,79 @@ function isPointInRing(point, ring) {
  */
 function isPointInPolygon(point, coordinates) {
   if (!coordinates || !coordinates.length) return false;
-  // Primer anillo es el límite exterior
   if (!isPointInRing(point, coordinates[0])) return false;
-  // Anillos posteriores son agujeros (si está dentro de un agujero, no está en el polígono)
   for (let i = 1; i < coordinates.length; i++) {
     if (isPointInRing(point, coordinates[i])) return false;
   }
   return true;
 }
 
+const extractZoneName = (props = {}, fallbackIdx = 1) => {
+  return (
+    props.zona ||
+    props.sector ||
+    props.nombre ||
+    props.name ||
+    props.codigo ||
+    props.man ||
+    props.id ||
+    `Zona ${fallbackIdx}`
+  );
+};
+
 /**
- * Busca automáticamente el código de la manzana censal a partir de coordenadas GPS [lat, lng].
- * 1. Primero busca inclusión exacta en el polígono.
- * 2. Si el encuestador está en la vereda o acera justo afuera, busca la manzana más cercana dentro de un radio de ~100 metros.
+ * Carga la capa GeoJSON opcional guardada por el usuario (si existe).
  */
-export function findManzanaByCoords(lat, lng, customGeoJSON = null) {
-  const geojson = customGeoJSON || defaultManzanasGeoJSON;
-  if (!lat || !lng || !geojson || !geojson.features) return null;
+export function getStoredCustomGeoJSON() {
+  try {
+    const raw = localStorage.getItem('ensing_custom_geojson');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.type === 'FeatureCollection' && Array.isArray(parsed?.features)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Busca automáticamente el polígono o zona correspondiente a coordenadas GPS [lat, lng]
+ * únicamente si existe una capa GeoJSON personalizada cargada.
+ */
+export function findZoneByCoords(lat, lng, customGeoJSON = null) {
+  const geojson = customGeoJSON || getStoredCustomGeoJSON();
+  if (!lat || !lng || !geojson || !Array.isArray(geojson.features) || geojson.features.length === 0) {
+    return null;
+  }
 
   const latNum = parseFloat(lat);
   const lngNum = parseFloat(lng);
   if (isNaN(latNum) || isNaN(lngNum)) return null;
 
-  const point = [lngNum, latNum]; // GeoJSON usa [lng, lat]
+  const point = [lngNum, latNum];
 
-  // 1. Coincidencia exacta de contención
-  for (const feature of geojson.features) {
+  // 1. Inclusión exacta en polígono
+  for (let idx = 0; idx < geojson.features.length; idx++) {
+    const feature = geojson.features[idx];
     const geom = feature.geometry;
     if (!geom) continue;
 
-    if (geom.type === 'Polygon') {
-      if (isPointInPolygon(point, geom.coordinates)) {
-        return {
-          manzana: feature.properties?.man || feature.properties?.name || '040550001010002',
-          nombre: feature.properties?.name || '',
-          parroquia: feature.properties?.par || 'SAN GABRIEL',
-          exactMatch: true,
-        };
-      }
-    } else if (geom.type === 'MultiPolygon') {
+    if (geom.type === 'Polygon' && isPointInPolygon(point, geom.coordinates)) {
+      return {
+        zona: String(extractZoneName(feature.properties, idx + 1)),
+        properties: feature.properties || {},
+        exactMatch: true,
+      };
+    }
+
+    if (geom.type === 'MultiPolygon') {
       for (const polyCoords of geom.coordinates) {
         if (isPointInPolygon(point, polyCoords)) {
           return {
-            manzana: feature.properties?.man || feature.properties?.name || '040550001010002',
-            nombre: feature.properties?.name || '',
-            parroquia: feature.properties?.par || 'SAN GABRIEL',
+            zona: String(extractZoneName(feature.properties, idx + 1)),
+            properties: feature.properties || {},
             exactMatch: true,
           };
         }
@@ -73,17 +100,22 @@ export function findManzanaByCoords(lat, lng, customGeoJSON = null) {
     }
   }
 
-  // 2. Si está en la acera o calle inmediata (tolerancia de aprox. 100m)
+  // 2. Proximidad inmediata (~130 metros)
   let closestFeature = null;
-  let minDistanceSq = 0.0012 * 0.0012; // ~130 metros en grados lat/lng
+  let closestIdx = 0;
+  let minDistanceSq = 0.0012 * 0.0012;
 
-  for (const feature of geojson.features) {
+  for (let idx = 0; idx < geojson.features.length; idx++) {
+    const feature = geojson.features[idx];
     const geom = feature.geometry;
     if (!geom) continue;
 
-    const rings = geom.type === 'Polygon'
-      ? geom.coordinates
-      : (geom.type === 'MultiPolygon' ? geom.coordinates.flat(1) : []);
+    const rings =
+      geom.type === 'Polygon'
+        ? geom.coordinates
+        : geom.type === 'MultiPolygon'
+        ? geom.coordinates.flat(1)
+        : [];
 
     for (const ring of rings) {
       for (const pt of ring) {
@@ -93,6 +125,7 @@ export function findManzanaByCoords(lat, lng, customGeoJSON = null) {
         if (distSq < minDistanceSq) {
           minDistanceSq = distSq;
           closestFeature = feature;
+          closestIdx = idx;
         }
       }
     }
@@ -100,9 +133,8 @@ export function findManzanaByCoords(lat, lng, customGeoJSON = null) {
 
   if (closestFeature) {
     return {
-      manzana: closestFeature.properties?.man || closestFeature.properties?.name || '040550001010002',
-      nombre: closestFeature.properties?.name || '',
-      parroquia: closestFeature.properties?.par || 'SAN GABRIEL',
+      zona: String(extractZoneName(closestFeature.properties, closestIdx + 1)),
+      properties: closestFeature.properties || {},
       exactMatch: false,
     };
   }

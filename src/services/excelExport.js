@@ -1,8 +1,9 @@
 import * as XLSX from 'xlsx';
+import { getClassificationsList, getStatusConfig, normalizeStatusKey } from '../constants';
+import { notify } from '../components/NotifyProvider';
 
-/**
- * Formatea fechas a hora local ecuatoriana legible DD/MM/AAAA HH:mm
- */
+import { isPhotoValue } from './photoUtils';
+
 const formatLocalTime = (val) => {
   if (!val) return 'N/A';
   try {
@@ -14,266 +15,218 @@ const formatLocalTime = (val) => {
     const hours = String(d.getHours()).padStart(2, '0');
     const minutes = String(d.getMinutes()).padStart(2, '0');
     return `${day}/${month}/${year} ${hours}:${minutes}`;
-  } catch (e) {
+  } catch {
     return String(val);
   }
 };
 
+const formatAnswerValue = (val) => {
+  if (Array.isArray(val)) return val.join(', ');
+  if (val === null || val === undefined || val === '') return '';
+  const str = String(val);
+  if (str.startsWith('data:image/')) return 'Fotografía adjunta (ver en plataforma)';
+  return str;
+};
+
+const formatPhotoColumn = (val) => {
+  if (!val || typeof val !== 'string') return '';
+  if (val.startsWith('data:image/')) return 'Fotografía adjunta (ver en plataforma)';
+  if (isPhotoValue(val)) return val;
+  return '';
+};
+
 /**
- * Genera y descarga el reporte oficial institucional en formato Excel (.xlsx).
- * Contiene 4 hojas profesionales:
- * 1. Resumen Ejecutivo y Totales
- * 2. Base Completa de Encuestas (con links GPS a Google Maps)
- * 3. Rendimiento por Encuestador (con conteos y efectividad)
- * 4. Prioridades Ciudadanas (Ranking de problemas barriales)
+ * Genera y descarga el reporte profesional de ENSING en formato Excel (.xlsx)
+ * con columnas generadas dinámicamente según las preguntas configuradas por el Administrador.
  */
-export const exportSurveysToExcel = (surveys = [], statsCounts = {}, encuestadoresStats = []) => {
+export const exportSurveysToExcel = (surveys = [], statsCounts = {}, encuestadoresStats = [], formConfig = null) => {
   try {
     const wb = XLSX.utils.book_new();
     const total = surveys.length;
     const fechaReporte = formatLocalTime(new Date());
+    const statusConfig = getStatusConfig(formConfig);
+    const visibleClassifications = getClassificationsList(formConfig, { includeHidden: false });
+    const projectName = formConfig?.projectName || 'Toma de Datos en Tiempo Real · ENSING';
+    const activeQuestions = (formConfig?.questions || []).filter((q) => q.active !== false);
 
-    // ════════════════════════════════════════════════════════════════════
-    // HOJA 1: RESUMEN EJECUTIVO Y TOTALES
-    // ════════════════════════════════════════════════════════════════════
+    // 1. HOJA: RESUMEN EJECUTIVO
     const pct = (val) => (total > 0 ? ((val / total) * 100).toFixed(1) : '0.0');
-    const totalEfectivas = (statsCounts.voto_seguro || 0) + (statsCounts.indeciso || 0) + (statsCounts.no_vota || 0);
-    const pctFavorableEfectivo = totalEfectivas > 0 ? (((statsCounts.voto_seguro || 0) / totalEfectivas) * 100).toFixed(1) : '0.0';
+    const firstId = visibleClassifications[0]?.id || 'positivo';
+    const totalEfectivas = surveys.filter((s) => {
+      const k = normalizeStatusKey(s.status || s.resultado_voto);
+      return k !== 'ausente' && k !== 'no_aplica';
+    }).length;
+    const pctFavorable = totalEfectivas > 0 ? (((statsCounts[firstId] || 0) / totalEfectivas) * 100).toFixed(1) : '0.0';
 
     const resumenRows = [
-      { 'REPORTE TERRITORIAL OFICIAL': 'BRIGADA RENOVACIÓN - ALCALDÍA DE MONTÚFAR', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'OBSERVACIÓN': '' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'Campaña Oficial Dr. Fabián Robles', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'OBSERVACIÓN': '' },
-      { 'REPORTE TERRITORIAL OFICIAL': `Fecha de Emisión: ${fechaReporte}`, 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'OBSERVACIÓN': '' },
-      { 'REPORTE TERRITORIAL OFICIAL': '', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'OBSERVACIÓN': '' },
-      { 'REPORTE TERRITORIAL OFICIAL': '1. BALANCE GENERAL DE SEMAFORIZACIÓN', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'OBSERVACIÓN': '' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'VOTO SEGURO (Respaldo Firme)', 'VALOR / TOTAL': statsCounts.voto_seguro || 0, 'PORCENTAJE': `${pct(statsCounts.voto_seguro || 0)}%`, 'OBSERVACIÓN': 'Voto consolidado y favorable' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'INDECISO / POR DEFINIR', 'VALOR / TOTAL': statsCounts.indeciso || 0, 'PORCENTAJE': `${pct(statsCounts.indeciso || 0)}%`, 'OBSERVACIÓN': 'Requiere revisita y entrega de propuestas' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'NO VOTA / NO REGRESAR', 'VALOR / TOTAL': statsCounts.no_vota || 0, 'PORCENTAJE': `${pct(statsCounts.no_vota || 0)}%`, 'OBSERVACIÓN': 'Oposición o rechazo a la visita' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'NADIE EN DOMICILIO', 'VALOR / TOTAL': statsCounts.nadie_en_casa || 0, 'PORCENTAJE': `${pct(statsCounts.nadie_en_casa || 0)}%`, 'OBSERVACIÓN': 'Viviendas cerradas sin respuesta' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'ZONA NO TRABAJABLE', 'VALOR / TOTAL': statsCounts.no_trabajable || 0, 'PORCENTAJE': `${pct(statsCounts.no_trabajable || 0)}%`, 'OBSERVACIÓN': 'Predios baldíos, comercios o deshabitados' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'TOTAL GENERAL DE VISITAS EN TERRITORIO', 'VALOR / TOTAL': total, 'PORCENTAJE': '100.0%', 'OBSERVACIÓN': '100% registros georreferenciados' },
-      { 'REPORTE TERRITORIAL OFICIAL': '', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'OBSERVACIÓN': '' },
-      { 'REPORTE TERRITORIAL OFICIAL': '2. EFECTIVIDAD SOBRE CONTACTOS CIUDADANOS', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'OBSERVACIÓN': '' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'Total Entrevistas Efectivas (Ciudadanos contactados)', 'VALOR / TOTAL': totalEfectivas, 'PORCENTAJE': `${pct(totalEfectivas)}%`, 'OBSERVACIÓN': 'Excluye casas cerradas y zonas vacías' },
-      { 'REPORTE TERRITORIAL OFICIAL': 'Porcentaje de Apoyo Favorable Efectivo', 'VALOR / TOTAL': `${pctFavorableEfectivo}%`, 'PORCENTAJE': `${pctFavorableEfectivo}%`, 'OBSERVACIÓN': 'Votos Seguros sobre total de ciudadanos atendidos' },
+      { 'REPORTE OFICIAL ENSING': 'ENSING · GROWTH PARTNER — SISTEMA DE TOMA DE DATOS EN TIEMPO REAL', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'DETALLE': '' },
+      { 'REPORTE OFICIAL ENSING': `Proyecto / Operativo: ${projectName}`, 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'DETALLE': '' },
+      { 'REPORTE OFICIAL ENSING': `Fecha de Emisión: ${fechaReporte}`, 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'DETALLE': '' },
+      { 'REPORTE OFICIAL ENSING': '', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'DETALLE': '' },
+      { 'REPORTE OFICIAL ENSING': `1. ${(formConfig?.classificationTitle || 'CLASIFICACIÓN · ENSING').toUpperCase()}`, 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'DETALLE': '' },
+      ...visibleClassifications.map((c) => ({
+        'REPORTE OFICIAL ENSING': c.label.toUpperCase(),
+        'VALOR / TOTAL': statsCounts[c.id] || 0,
+        'PORCENTAJE': `${pct(statsCounts[c.id] || 0)}%`,
+        'DETALLE': c.sublabel || '',
+      })),
+      { 'REPORTE OFICIAL ENSING': 'TOTAL GENERAL DE REGISTROS', 'VALOR / TOTAL': total, 'PORCENTAJE': '100.0%', 'DETALLE': 'Base consolidada en tiempo real' },
+      { 'REPORTE OFICIAL ENSING': '', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'DETALLE': '' },
+      { 'REPORTE OFICIAL ENSING': '2. INDICADORES DE EFECTIVIDAD', 'VALOR / TOTAL': '', 'PORCENTAJE': '', 'DETALLE': '' },
+      { 'REPORTE OFICIAL ENSING': 'Registros Efectivos', 'VALOR / TOTAL': totalEfectivas, 'PORCENTAJE': `${pct(totalEfectivas)}%`, 'DETALLE': 'Contactos o puntos levantados' },
+      { 'REPORTE OFICIAL ENSING': 'Tasa de Clasificación Principal sobre Efectivos', 'VALOR / TOTAL': `${pctFavorable}%`, 'PORCENTAJE': `${pctFavorable}%`, 'DETALLE': `${statusConfig[firstId]?.label || firstId} / Efectivos` },
     ];
 
     const wsResumen = XLSX.utils.json_to_sheet(resumenRows);
-    wsResumen['!cols'] = [
-      { wch: 48 }, // Indicador
-      { wch: 22 }, // Total
-      { wch: 18 }, // Porcentaje
-      { wch: 45 }, // Observación
-    ];
+    wsResumen['!cols'] = [{ wch: 50 }, { wch: 20 }, { wch: 16 }, { wch: 48 }];
     XLSX.utils.book_append_sheet(wb, wsResumen, 'Resumen Ejecutivo');
 
-    // ════════════════════════════════════════════════════════════════════
-    // HOJA 2: BASE COMPLETA DE ENCUESTAS (DETALLE VIVIENDA A VIVIENDA)
-    // ════════════════════════════════════════════════════════════════════
-    const encuestasRows = (surveys && surveys.length > 0)
-      ? surveys.map((s, idx) => {
-          const rawVoto = s.votaria_robles || s.resultado_voto || '';
-          const semaforoTexto = (
-            rawVoto === 'voto_seguro' ? 'Voto Seguro' :
-            rawVoto === 'indeciso' ? 'Indeciso' :
-            rawVoto === 'no_vota' ? 'No Vota' :
-            rawVoto === 'nadie_en_casa' ? 'Nadie en Domicilio' :
-            rawVoto === 'no_trabajable' ? 'Zona No Trabajable' : 'Sin definir'
-          );
+    // 2. HOJA: BASE COMPLETA DE DATOS (CON COLUMNAS DINÁMICAS)
+    const encuestasRows =
+      surveys.length > 0
+        ? surveys.map((s, idx) => {
+            const stKey = normalizeStatusKey(s.status || s.resultado_voto);
+            const stLabel = statusConfig[stKey]?.label || stKey;
+            const hasCoords = s.hasCoords && s.lat != null && s.lng != null;
+            const mapsLink = hasCoords
+              ? `https://www.google.com/maps?q=${Number(s.lat).toFixed(6)},${Number(s.lng).toFixed(6)}`
+              : 'Sin coordenadas';
 
-          const apoyoStr = s.apoyo_robles === 'si' ? 'Sí, contamos con su apoyo'
-            : s.apoyo_robles === 'no' ? 'No apoya la candidatura'
-            : s.apoyo_robles === 'tal_vez' ? 'Tal vez / Por definir'
-            : (s.tipo_visita === 'nadie_en_casa' ? 'Nadie en domicilio' : s.tipo_visita === 'no_trabajable' ? 'Zona no trabajable' : 'No consultado');
+            const row = {
+              'N°': idx + 1,
+              'Fecha y Hora': formatLocalTime(s.ts || s.created_at),
+              'Operador': s.encuestador || 'No asignado',
+              'Estado / Semáforo': stLabel,
+              'Referencia / Punto': s.referencia || s.nombre || 'Punto Registrado',
+              'Zona / Sector': s.zona || '',
+            };
 
-          const prioridadStr = s.problema_prioritario === 'Otro (especificar)'
-            ? (s.problema_prioritario_otro ? `Otro: ${s.problema_prioritario_otro}` : 'Otro')
-            : (s.problema_prioritario || 'No especificado');
+            // Agregar una columna por cada pregunta configurada por el administrador
+            activeQuestions.forEach((q, qIdx) => {
+              const colName = `${qIdx + 1}. ${q.label}`;
+              row[colName] = formatAnswerValue(s.answers?.[q.id]);
+            });
 
-          const regresarStr = s.podemos_regresar === 'si' ? 'Sí, con gusto puede regresar'
-            : s.podemos_regresar === 'no' ? 'No regresar (no insistir)'
-            : s.podemos_regresar === 'quizas' ? 'Quizás más adelante'
-            : (s.tipo_visita === 'nadie_en_casa' ? 'Nadie en domicilio' : s.tipo_visita === 'no_trabajable' ? 'Zona no trabajable' : 'No consultado');
-
-          const problemasStr = Array.isArray(s.problemas)
-            ? s.problemas.join(', ') + (s.problemas_otro ? ` | Otro: ${s.problemas_otro}` : '')
-            : (s.problemas || s.problemas_otro || 'Ninguna');
-
-          const latNum = parseFloat(s.lat);
-          const lngNum = parseFloat(s.lng);
-          const mapsLink = (!isNaN(latNum) && !isNaN(lngNum))
-            ? `https://www.google.com/maps?q=${latNum.toFixed(6)},${lngNum.toFixed(6)}`
-            : 'Sin coordenadas';
-
-          return {
-            'N°': idx + 1,
-            'Fecha y Hora': formatLocalTime(s.fecha || s.ts || s.created_at),
-            'Encuestador': s.encuestador || 'No asignado',
-            'Semaforización Oficial': semaforoTexto,
-            'Vivienda / Nombre': s.nombre || 'Vivienda',
-            'Manzana Censal (CPV)': s.manzana || 'S/N',
-            'N° Medidor / Casa': s.numero_medidor_casa || s.numero_casa || 'S/N',
-            'Descripción de la Vivienda': s.descripcion_casa || 'Sin descripción',
-            '1. ¿Contamos con su apoyo?': apoyoStr,
-            '2. ¿Podemos regresar?': regresarStr,
-            '3. Problema Municipal Prioritario': prioridadStr,
-            'Otras Necesidades del Sector': problemasStr,
-            'Parroquia': s.parroquia || 'San Gabriel (Centro)',
-            'Observaciones': s.observaciones || '',
-            'Latitud (GPS)': latNum ? latNum.toFixed(6) : '',
-            'Longitud (GPS)': lngNum ? lngNum.toFixed(6) : '',
-            'Ver en Google Maps': mapsLink,
-            'ID Registro': s.id || '',
-          };
-        })
-      : [{
-          'N°': 1,
-          'Fecha y Hora': 'Sin registros aún',
-          'Encuestador': 'N/A',
-          'Semaforización Oficial': 'N/A',
-          'Vivienda / Nombre': 'Plantilla lista',
-          'Manzana Censal (CPV)': 'N/A',
-          'N° Medidor / Casa': 'N/A',
-          'Descripción de la Vivienda': 'N/A',
-          '1. ¿Contamos con su apoyo?': 'N/A',
-          '2. ¿Podemos regresar?': 'N/A',
-          '3. Problema Municipal Prioritario': 'N/A',
-          'Otras Necesidades del Sector': 'N/A',
-          'Parroquia': 'Montúfar',
-          'Observaciones': '',
-          'Latitud (GPS)': '',
-          'Longitud (GPS)': '',
-          'Ver en Google Maps': '',
-          'ID Registro': '',
-        }];
+            row['Evidencia Fotográfica'] = formatPhotoColumn(s.photo_url);
+            row['Observaciones'] = s.observaciones || '';
+            row['Latitud (GPS)'] = hasCoords ? Number(s.lat).toFixed(6) : '';
+            row['Longitud (GPS)'] = hasCoords ? Number(s.lng).toFixed(6) : '';
+            row['Enlace Google Maps'] = mapsLink;
+            row['ID Registro'] = s.id || '';
+            return row;
+          })
+        : [
+            {
+              'N°': 1,
+              'Fecha y Hora': 'Sin registros aún',
+              'Operador': 'N/A',
+              'Estado / Semáforo': 'N/A',
+              'Referencia / Punto': 'Plantilla ENSING lista',
+              'Zona / Sector': '',
+            },
+          ];
 
     const wsEncuestas = XLSX.utils.json_to_sheet(encuestasRows);
     wsEncuestas['!cols'] = [
-      { wch: 6 },  // N°
-      { wch: 19 }, // Fecha y Hora
-      { wch: 24 }, // Encuestador
-      { wch: 24 }, // Semaforización Oficial
-      { wch: 28 }, // Vivienda / Nombre
-      { wch: 22 }, // Manzana CPV
-      { wch: 20 }, // N° Medidor
-      { wch: 34 }, // Descripción Vivienda
-      { wch: 26 }, // ¿Contamos con su apoyo?
-      { wch: 26 }, // ¿Podemos regresar?
-      { wch: 40 }, // Problema Prioritario
-      { wch: 38 }, // Otras Necesidades
-      { wch: 22 }, // Parroquia
-      { wch: 28 }, // Observaciones
-      { wch: 15 }, // Latitud
-      { wch: 15 }, // Longitud
-      { wch: 44 }, // Google Maps Link
-      { wch: 36 }, // ID Registro
+      { wch: 6 },
+      { wch: 18 },
+      { wch: 24 },
+      { wch: 24 },
+      { wch: 26 },
+      { wch: 20 },
+      ...activeQuestions.map(() => ({ wch: 30 })),
+      { wch: 34 },
+      { wch: 30 },
+      { wch: 14 },
+      { wch: 14 },
+      { wch: 44 },
+      { wch: 34 },
     ];
-    XLSX.utils.book_append_sheet(wb, wsEncuestas, 'Base Completa Encuestas');
+    XLSX.utils.book_append_sheet(wb, wsEncuestas, 'Base Completa Datos');
 
-    // ════════════════════════════════════════════════════════════════════
-    // HOJA 3: RENDIMIENTO POR ENCUESTADOR
-    // ════════════════════════════════════════════════════════════════════
-    const encRows = (encuestadoresStats && encuestadoresStats.length > 0)
-      ? encuestadoresStats.map((e, idx) => ({
-          'N°': idx + 1,
-          'Encuestador': e.nombre || 'N/A',
-          'Correo Institucional': e.email || 'N/A',
-          'Total Visitas': e.total || 0,
-          'Voto Seguro': e.voto_seguro || 0,
-          'Indeciso': e.indeciso || 0,
-          'No Vota': e.no_vota || 0,
-          'Nadie en Domicilio': e.nadie_en_casa || 0,
-          'Zona No Trabajable': e.no_trabajable || 0,
-          '% Efectividad Voto Seguro': `${e.efectividad || 0}%`,
-          'Manzanas Cubiertas': e.manzanasCount || 0,
-          'Detalle Manzanas Visitadas': e.manzanasPreview || 'S/N',
-          'Estado GPS en Vivo': e.isOnline ? 'En Línea (Activo)' : 'Inactivo',
-        }))
-      : [{ 'Aviso': 'No hay encuestadores con visitas registradas aún' }];
+    // 3. HOJA: RENDIMIENTO POR OPERADOR
+    const encRows =
+      encuestadoresStats.length > 0
+        ? encuestadoresStats.map((e, idx) => {
+            const row = {
+              'N°': idx + 1,
+              'Operador': e.nombre || 'N/A',
+              'Correo': e.email || 'N/A',
+              'Total Registros': e.total || 0,
+            };
+            visibleClassifications.forEach((c) => {
+              row[c.label] = e[c.id] || 0;
+            });
+            row['% Principal'] = `${e.efectividad || 0}%`;
+            row['Estado GPS'] = e.isOnline ? 'En Línea' : 'Inactivo';
+            return row;
+          })
+        : [{ Aviso: 'No hay operadores con registros aún' }];
 
     const wsEnc = XLSX.utils.json_to_sheet(encRows);
     wsEnc['!cols'] = [
-      { wch: 6 },  // N°
-      { wch: 26 }, // Encuestador
-      { wch: 28 }, // Correo
-      { wch: 16 }, // Total
-      { wch: 16 }, // Voto Seguro
-      { wch: 14 }, // Indeciso
-      { wch: 14 }, // No Vota
-      { wch: 22 }, // Nadie en Domicilio
-      { wch: 22 }, // No Trabajable
-      { wch: 26 }, // % Efectividad
-      { wch: 20 }, // Manzanas Cubiertas
-      { wch: 34 }, // Detalle Manzanas
-      { wch: 20 }, // Estado GPS
+      { wch: 6 }, { wch: 24 }, { wch: 28 }, { wch: 16 },
+      { wch: 20 }, { wch: 20 }, { wch: 20 }, { wch: 20 },
+      { wch: 20 }, { wch: 14 }, { wch: 14 },
     ];
-    XLSX.utils.book_append_sheet(wb, wsEnc, 'Rendimiento Encuestadores');
+    XLSX.utils.book_append_sheet(wb, wsEnc, 'Rendimiento Operadores');
 
-    // ════════════════════════════════════════════════════════════════════
-    // HOJA 4: PRIORIDADES CIUDADANAS (RANKING DE NECESIDADES)
-    // ════════════════════════════════════════════════════════════════════
-    const prioridadesMap = {};
-    surveys.forEach((s) => {
-      const p = s.problema_prioritario;
-      if (p && p.trim() && p !== 'No especificado') {
-        prioridadesMap[p] = (prioridadesMap[p] || 0) + 1;
-      }
-    });
+    // 4. HOJA: ANÁLISIS POR PREGUNTA
+    const analisisRows = [];
+    activeQuestions
+      .filter((q) => ['single_choice', 'multi_choice', 'yes_no', 'scale'].includes(q.type))
+      .forEach((q) => {
+        const counts = {};
+        surveys.forEach((s) => {
+          const ans = s.answers?.[q.id];
+          if (Array.isArray(ans)) {
+            ans.forEach((v) => { counts[v] = (counts[v] || 0) + 1; });
+          } else if (ans !== undefined && ans !== null && String(ans).trim() !== '') {
+            counts[String(ans)] = (counts[String(ans)] || 0) + 1;
+          }
+        });
+        const sum = Object.values(counts).reduce((a, b) => a + b, 0);
+        Object.entries(counts)
+          .sort((a, b) => b[1] - a[1])
+          .forEach(([resp, cnt]) => {
+            analisisRows.push({
+              'Pregunta': q.label,
+              'Opción / Respuesta': resp,
+              'Cantidad': cnt,
+              'Porcentaje': sum > 0 ? `${((cnt / sum) * 100).toFixed(1)}%` : '0.0%',
+            });
+          });
+      });
 
-    const sortedPrioridades = Object.entries(prioridadesMap)
-      .map(([problema, conteo]) => ({
-        problema,
-        conteo,
-        porcentaje: total > 0 ? ((conteo / total) * 100).toFixed(1) : '0.0',
-      }))
-      .sort((a, b) => b.conteo - a.conteo);
+    const wsAnalisis = XLSX.utils.json_to_sheet(
+      analisisRows.length > 0
+        ? analisisRows
+        : [{ Pregunta: 'Sin respuestas estructuradas registradas aún', 'Opción / Respuesta': '-', Cantidad: 0, Porcentaje: '0.0%' }]
+    );
+    wsAnalisis['!cols'] = [{ wch: 44 }, { wch: 32 }, { wch: 14 }, { wch: 14 }];
+    XLSX.utils.book_append_sheet(wb, wsAnalisis, 'Análisis por Pregunta');
 
-    const rankingRows = sortedPrioridades.length > 0
-      ? sortedPrioridades.map((r, idx) => ({
-          'Ranking': idx + 1,
-          'Problema o Necesidad Prioritaria del Cantón': r.problema,
-          'Votos / Menciones Ciudadanas': r.conteo,
-          '% de Importancia Ciudadana': `${r.porcentaje}%`,
-        }))
-      : [{ 'Ranking': 1, 'Problema o Necesidad Prioritaria del Cantón': 'No hay prioridades registradas aún', 'Votos / Menciones Ciudadanas': 0, '% de Importancia Ciudadana': '0.0%' }];
-
-    const wsPrioridades = XLSX.utils.json_to_sheet(rankingRows);
-    wsPrioridades['!cols'] = [
-      { wch: 10 }, // Ranking
-      { wch: 55 }, // Problema
-      { wch: 28 }, // Votos
-      { wch: 26 }, // %
-    ];
-    XLSX.utils.book_append_sheet(wb, wsPrioridades, 'Prioridades Ciudadanas');
-
-    // ════════════════════════════════════════════════════════════════════
-    // DESCARGA DEL ARCHIVO EXCEL (.XLSX) GARANTIZANDO EXTENSIÓN Y NOMBRE
-    // ════════════════════════════════════════════════════════════════════
+    // Descarga del archivo Excel (.xlsx)
     const dateStamp = new Date().toISOString().slice(0, 10);
-    const fileName = `Reporte_Oficial_Brigada_Renovacion_Montufar_${dateStamp}.xlsx`;
+    const fileName = `Reporte_ENSING_Datos_${dateStamp}.xlsx`;
 
     try {
-      // Usar Data URI con Base64 para que Chrome/Windows jamás use un ID temporal y fuerce el nombre .xlsx
       const b64 = XLSX.write(wb, { bookType: 'xlsx', type: 'base64' });
       const dataUri = 'data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,' + b64;
       const link = document.createElement('a');
       link.href = dataUri;
       link.download = fileName;
-      link.setAttribute('download', fileName);
       document.body.appendChild(link);
       link.click();
-      setTimeout(() => {
-        document.body.removeChild(link);
-      }, 800);
+      setTimeout(() => document.body.removeChild(link), 800);
       return true;
-    } catch (writeErr) {
-      console.warn('Fallback a XLSX.writeFile:', writeErr);
+    } catch {
       XLSX.writeFile(wb, fileName);
       return true;
     }
   } catch (error) {
-    console.error('Error al exportar archivo Excel:', error);
-    alert('Ocurrió un inconveniente al generar el archivo Excel: ' + (error?.message || error));
+    console.error('Error exportando Excel:', error);
+    notify.error('Error al generar Excel', error?.message || 'No se pudo generar el archivo .xlsx.', { category: 'EXPORTACIÓN' });
     return false;
   }
 };
