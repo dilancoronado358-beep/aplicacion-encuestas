@@ -15,6 +15,9 @@ export function AdminPanel({
   surveys,
   config,
   formConfig,
+  isOnline = true,
+  syncingQueue = false,
+  syncProgress = { done: 0, total: 0 },
   onClose,
   onExport,
   onClearAll,
@@ -281,28 +284,41 @@ export function AdminPanel({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {pendingCount > 0 ? <AlertCircle size={15} color="#09090b" /> : <CheckCircle2 size={15} color="#09090b" />}
-                <p style={{ fontWeight: 500, fontSize: '0.75rem', color: '#09090b', margin: 0 }}>
-                  {pendingCount > 0 ? `${pendingCount} registros pendientes por sincronizar` : 'Sincronización activa con base central'}
+                {syncingQueue ? (
+                  <RefreshCw size={14} color="#09090b" className="spin" />
+                ) : pendingCount > 0 ? (
+                  <AlertCircle size={15} color="#09090b" />
+                ) : (
+                  <CheckCircle2 size={15} color="#09090b" />
+                )}
+                <p style={{ fontWeight: 500, fontSize: '0.74rem', color: '#09090b', margin: 0 }}>
+                  {syncingQueue
+                    ? `Sincronizando ${syncProgress.done}/${Math.max(syncProgress.total, pendingCount)} registros…`
+                    : pendingCount > 0
+                      ? isOnline
+                        ? `${pendingCount} ${pendingCount === 1 ? 'registro pendiente' : 'registros pendientes'} por sincronizar`
+                        : `${pendingCount} ${pendingCount === 1 ? 'registro guardado' : 'registros guardados'} en el teléfono (sin señal)`
+                      : 'Sincronización activa con base central'}
                 </p>
               </div>
               {pendingCount > 0 && onSyncPending && (
                 <button
                   type="button"
+                  disabled={syncingQueue}
                   onClick={onSyncPending}
                   style={{
                     padding: '4px 10px',
-                    borderRadius: 2,
-                    border: '1px solid #09090b',
-                    background: '#09090b',
-                    color: '#ffffff',
+                    borderRadius: 4,
+                    border: '1px solid #18181b',
+                    background: syncingQueue ? '#f4f4f5' : '#18181b',
+                    color: syncingQueue ? '#71717a' : '#ffffff',
                     fontWeight: 600,
                     fontSize: '0.69rem',
-                    cursor: 'pointer',
+                    cursor: syncingQueue ? 'default' : 'pointer',
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  Subir ahora
+                  {syncingQueue ? 'Subiendo…' : 'Subir ahora'}
                 </button>
               )}
             </div>
@@ -500,8 +516,13 @@ export function AdminPanel({
               }}
             >
               <Trash2 size={13} />
-              {confirmClear ? 'Confirmar limpieza de vista local' : 'Limpiar vista local'}
+              {confirmClear ? 'Confirmar limpieza de historial sincronizado' : 'Limpiar historial local'}
             </button>
+            {pendingCount > 0 && (
+              <p style={{ margin: '5px 0 0', fontSize: '0.66rem', color: '#71717a', textAlign: 'center', lineHeight: 1.35 }}>
+                Los {pendingCount} {pendingCount === 1 ? 'registro pendiente' : 'registros pendientes'} sin subir permanecen protegidos.
+              </p>
+            )}
             {confirmClear && (
               <button
                 type="button"

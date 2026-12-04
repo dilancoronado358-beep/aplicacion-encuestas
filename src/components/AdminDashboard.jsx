@@ -160,7 +160,11 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       const seen = new Set();
       const unique = [];
       cloudSurveys.forEach((s) => {
-        const key = s.id ? String(s.id) : `${s.encuestador}_${s.ts}_${s.referencia}`;
+        const key = s.client_id
+          ? `cid_${s.client_id}`
+          : s.id
+            ? String(s.id)
+            : `${s.encuestador}_${s.ts}_${s.referencia}`;
         if (seen.has(key)) return;
         seen.add(key);
         unique.push({

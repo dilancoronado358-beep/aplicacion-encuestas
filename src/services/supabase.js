@@ -14,6 +14,36 @@ export const SUPABASE_KEY = 'sb_publishable_Xvmldjz6nShHwu8HLn0M2w_RpF2Wbx3';
 export const SYSTEM_FORM_CONFIG_TYPE = 'system_form_config';
 export const SYSTEM_FORM_CONFIG_TAG = 'ENSING_FORM_CONFIG';
 const LOCAL_FORM_CONFIG_KEY = 'ensing_form_config';
+const LOCAL_OFFLINE_USERS_KEY = 'ensing_offline_users';
+
+const cacheOfflineUser = (user, password = '') => {
+  if (!user?.email) return;
+  try {
+    const raw = localStorage.getItem(LOCAL_OFFLINE_USERS_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const key = user.email.trim().toLowerCase();
+    map[key] = {
+      name: user.name || key,
+      email: key,
+      rol: user.rol || 'encuestador',
+      goal: user.goal || 20,
+      password: password || map[key]?.password || '',
+      cachedAt: Date.now(),
+    };
+    localStorage.setItem(LOCAL_OFFLINE_USERS_KEY, JSON.stringify(map));
+  } catch {}
+};
+
+const findOfflineUser = (email) => {
+  if (!email) return null;
+  try {
+    const raw = localStorage.getItem(LOCAL_OFFLINE_USERS_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    return map[email.trim().toLowerCase()] || null;
+  } catch {
+    return null;
+  }
+};
 
 const headers = {
   apikey: SUPABASE_KEY,
@@ -154,8 +184,13 @@ export const getCachedFormConfig = () => {
  * 2. Respaldo automático en registro de configuración de `encuestas` y caché local.
  */
 export const fetchFormConfigCloud = async () => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return getCachedFormConfig();
+  }
   // 1. Intentar tabla dedicada public.formularios_ensing
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     const dedRes = await fetch(
       `${SUPABASE_URL}/rest/v1/formularios_ensing?activo=eq.true&order=updated_at.desc&limit=1`,
       {
@@ -164,8 +199,10 @@ export const fetchFormConfigCloud = async () => {
           apikey: SUPABASE_KEY,
           Authorization: `Bearer ${SUPABASE_KEY}`,
         },
+        signal: controller.signal,
       }
     );
+    clearTimeout(timeoutId);
     syncClockFromHeaders(dedRes);
     if (dedRes.ok) {
       const rows = await dedRes.json();
@@ -521,6 +558,7 @@ export const formatSurveyForSupabase = (record, statusLabels = {}) => {
 
   const extendedData = {
     schema_version: 2,
+    client_id: record.client_id || '',
     project_name: record.project_name || '',
     referencia: record.referencia || record.nombre || '',
     zona: record.zona || '',
@@ -591,6 +629,7 @@ export const unpackSurveyFromSupabase = (raw) => {
     ...raw,
     ...parsed,
     id: raw.id,
+    client_id: parsed.client_id || null,
     ts: raw.ts || raw.created_at,
     referencia: parsed.referencia || raw.nombre || 'Punto Registrado',
     nombre: parsed.referencia || raw.nombre || 'Punto Registrado',
@@ -611,8 +650,41 @@ export const unpackSurveyFromSupabase = (raw) => {
   };
 };
 
-export const uploadSurvey = async (record, statusLabels = {}) => {
+export const checkSurveyExistsByClientId = async (clientId) => {
+  if (!clientId) return false;
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6500);
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/encuestas?select=id&conoce_candidato=like.*${encodeURIComponent(clientId)}*&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+        signal: controller.signal,
+      }
+    );
+    clearTimeout(timeoutId);
+    if (!res.ok) return false;
+    const rows = await res.json();
+    return Array.isArray(rows) && rows.length > 0;
+  } catch {
+    return false;
+  }
+};
+
+export const uploadSurvey = async (record, statusLabels = {}, { checkDuplicate = false } = {}) => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    if (checkDuplicate && record?.client_id) {
+      const alreadyUploaded = await checkSurveyExistsByClientId(record.client_id);
+      if (alreadyUploaded) return true;
+    }
+
     const resolvedRecord = await resolveRecordPhotos(record);
     const payload = formatSurveyForSupabase(resolvedRecord, statusLabels);
     const controller = new AbortController();
@@ -656,14 +728,21 @@ export const uploadSurveysBatch = async (records, statusLabels = {}) => {
 };
 
 export const fetchCloudSurveys = async () => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     const res = await fetch(`${SUPABASE_URL}/rest/v1/encuestas?select=*&order=created_at.desc`, {
       method: 'GET',
       headers: {
         apikey: SUPABASE_KEY,
         Authorization: `Bearer ${SUPABASE_KEY}`,
       },
+      signal: controller.signal,
     });
+    clearTimeout(timeoutId);
     syncClockFromHeaders(res);
     if (!res.ok) {
       console.warn('Error fetching cloud records, status:', res.status);
@@ -726,16 +805,18 @@ export const registerEncuestadorCloud = async (userData) => {
           };
         }
         // Si coincide la contraseña, reactivar si estaba inactivo y permitir ingreso inmediato
+        const resolvedUser = {
+          name: u.nombre || cleanName,
+          email: u.email,
+          rol: u.rol || role,
+          goal: 20,
+          gps: true,
+          loggedIn: true,
+        };
+        cacheOfflineUser(resolvedUser, cleanPassword);
         return {
           success: true,
-          user: {
-            name: u.nombre || cleanName,
-            email: u.email,
-            rol: u.rol || role,
-            goal: 20,
-            gps: true,
-            loggedIn: true,
-          },
+          user: resolvedUser,
         };
       }
     }
@@ -761,16 +842,18 @@ export const registerEncuestadorCloud = async (userData) => {
       if (Array.isArray(created) && created[0]?.created_at) {
         syncClockFromServerTimestamp(created[0].created_at);
       }
+      const createdUser = {
+        name: cleanName,
+        email: cleanEmail,
+        rol: role,
+        goal: 20,
+        gps: true,
+        loggedIn: true,
+      };
+      cacheOfflineUser(createdUser, cleanPassword);
       return {
         success: true,
-        user: {
-          name: cleanName,
-          email: cleanEmail,
-          rol: role,
-          goal: 20,
-          gps: true,
-          loggedIn: true,
-        },
+        user: createdUser,
       };
     }
 
@@ -823,6 +906,11 @@ export const loginUserCloud = async (email, password) => {
   }
 
   try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('offline');
+    }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(
       `${SUPABASE_URL}/rest/v1/encuestadores?email=eq.${encodeURIComponent(cleanEmail)}&select=*`,
       {
@@ -831,8 +919,10 @@ export const loginUserCloud = async (email, password) => {
           apikey: SUPABASE_KEY,
           Authorization: `Bearer ${SUPABASE_KEY}`,
         },
+        signal: controller.signal,
       }
     );
+    clearTimeout(timeoutId);
     syncClockFromHeaders(res);
     if (res.ok) {
       const users = await res.json();
@@ -841,21 +931,41 @@ export const loginUserCloud = async (email, password) => {
         if (u.password && u.password !== password) {
           return { success: false, error: 'Contraseña incorrecta.' };
         }
+        const verifiedUser = {
+          name: u.nombre,
+          email: u.email,
+          rol: u.rol || 'encuestador',
+          goal: 20,
+          gps: true,
+          loggedIn: true,
+        };
+        cacheOfflineUser(verifiedUser, password);
         return {
           success: true,
-          user: {
-            name: u.nombre,
-            email: u.email,
-            rol: u.rol || 'encuestador',
-            goal: 20,
-            gps: true,
-            loggedIn: true,
-          },
+          user: verifiedUser,
         };
       }
     }
   } catch (e) {
     console.warn('No se pudo verificar en Supabase, usando modo local:', e);
+    const cached = findOfflineUser(cleanEmail);
+    if (cached) {
+      if (cached.password && password && cached.password !== password) {
+        return { success: false, error: 'Contraseña incorrecta.' };
+      }
+      return {
+        success: true,
+        offline: true,
+        user: {
+          name: cached.name,
+          email: cached.email,
+          rol: cached.rol || 'encuestador',
+          goal: cached.goal || 20,
+          gps: true,
+          loggedIn: true,
+        },
+      };
+    }
   }
 
   // Si inicia sesión con un correo nuevo sin registrarse antes, darlo de alta automáticamente en Supabase
@@ -863,23 +973,29 @@ export const loginUserCloud = async (email, password) => {
     ? cleanEmail.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
     : cleanEmail;
 
-  registerEncuestadorCloud({
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    registerEncuestadorCloud({
+      name: inferredName,
+      email: cleanEmail,
+      password: password || 'ensing2026',
+      rol: 'encuestador',
+    }).catch(() => {});
+  }
+
+  const fallbackUser = {
     name: inferredName,
     email: cleanEmail,
-    password: password || 'ensing2026',
     rol: 'encuestador',
-  }).catch(() => {});
+    goal: 20,
+    gps: true,
+    loggedIn: true,
+  };
+  cacheOfflineUser(fallbackUser, password);
 
   return {
     success: true,
-    user: {
-      name: inferredName,
-      email: cleanEmail,
-      rol: 'encuestador',
-      goal: 20,
-      gps: true,
-      loggedIn: true,
-    },
+    offline: typeof navigator !== 'undefined' && navigator.onLine === false,
+    user: fallbackUser,
   };
 };
 
@@ -918,6 +1034,7 @@ export const sendEncuestadorHeartbeat = async (
   { force = false } = {}
 ) => {
   if (!email || !isValidCoord(lat, lng)) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
 
   const cleanEmail = email.toLowerCase().trim();
   const cleanLat = parseFloat(lat);

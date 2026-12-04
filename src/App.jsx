@@ -3,7 +3,8 @@ import {
   ChevronRight, User, CheckCircle2, Send,
   ArrowLeft, Settings, WifiOff, Download, RefreshCw,
   Navigation, Zap, FileText, Check,
-  ClipboardList, Tag, MapPin, Crosshair, AlertTriangle
+  ClipboardList, Tag, MapPin, Crosshair, AlertTriangle,
+  CloudUpload, HardDrive
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -28,12 +29,20 @@ import { notify } from './components/NotifyProvider';
 import { isPhotoValue } from './services/photoUtils';
 import {
   uploadSurvey,
-  uploadSurveysBatch,
   sendEncuestadorHeartbeat,
   fetchCloudSurveys,
   fetchFormConfigCloud,
   getCachedFormConfig,
 } from './services/supabase';
+import {
+  generateClientId,
+  savePendingSurvey,
+  getAllPendingSurveys,
+  removePendingSurvey,
+  saveOfflineRecentCache,
+  getOfflineRecentCache,
+  clearOfflineRecentCache,
+} from './services/offlineStore';
 import {
   shouldAcceptPosition,
   acquireHighAccuracyGPS,
@@ -69,7 +78,20 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [surveys, setSurveys] = useState([]);
   const [formConfig, setFormConfig] = useState(() => getCachedFormConfig());
+  const formConfigRef = useRef(formConfig);
   const [syncingForm, setSyncingForm] = useState(false);
+  const [syncingQueue, setSyncingQueue] = useState(false);
+  const [syncProgress, setSyncProgress] = useState({ done: 0, total: 0 });
+  const [offlineReady, setOfflineReady] = useState(() => {
+    try {
+      return Boolean(
+        localStorage.getItem('ensing_pwa_cached') ||
+          (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller)
+      );
+    } catch {
+      return false;
+    }
+  });
 
   const [config, setConfig] = useState(() => {
     try {
@@ -107,7 +129,64 @@ export default function App() {
   const statusConfig = getStatusConfig(formConfig);
   const visibleStatusIds = new Set(statusOptions.map((o) => o.id));
 
-  const refreshFormSchema = async () => {
+  useEffect(() => {
+    formConfigRef.current = formConfig;
+  }, [formConfig]);
+
+  useEffect(() => {
+    const markReady = () => setOfflineReady(true);
+    window.addEventListener('ensing-offline-ready', markReady);
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker?.ready) {
+      navigator.serviceWorker.ready.then(() => setOfflineReady(true)).catch(() => {});
+    }
+    return () => window.removeEventListener('ensing-offline-ready', markReady);
+  }, []);
+
+  const mergeSurveyLists = (pendingList = [], cloudList = []) => {
+    const cloudClientIds = new Set(cloudList.filter((c) => c?.client_id).map((c) => c.client_id));
+    const seen = new Set();
+    const merged = [];
+
+    // 1. Mantener primero registros pendientes aún no confirmados en la nube
+    pendingList.forEach((p) => {
+      if (!p) return;
+      const cid = p.client_id || p.id;
+      if (cid && cloudClientIds.has(cid)) return;
+      const key = cid ? `cid_${cid}` : `${p.ts}_${p.referencia}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push({ ...p, uploaded: false, _isUploading: false });
+    });
+
+    // 2. Añadir registros sincronizados / en caché
+    cloudList.forEach((c) => {
+      if (!c) return;
+      const key = c.client_id
+        ? `cid_${c.client_id}`
+        : c.id
+          ? `id_${c.id}`
+          : `${c.ts}_${c.referencia}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push({ ...c, uploaded: true, _isUploading: false });
+    });
+
+    return merged.sort(
+      (a, b) => new Date(b.ts || b.created_at || 0).getTime() - new Date(a.ts || a.created_at || 0).getTime()
+    );
+  };
+
+  const refreshFormSchema = async ({ silent = false } = {}) => {
+    if (!navigator.onLine) {
+      if (!silent) {
+        notify.info(
+          'Usando formulario guardado en el dispositivo',
+          'Sin conexión a internet. Puede continuar registrando con las últimas preguntas descargadas.',
+          { category: 'MODO OFFLINE' }
+        );
+      }
+      return;
+    }
     setSyncingForm(true);
     const cloudSchema = await fetchFormConfigCloud();
     if (cloudSchema) {
@@ -116,13 +195,136 @@ export default function App() {
     setSyncingForm(false);
   };
 
-  useEffect(() => {
-    fetchCloudSurveys().then((list) => {
-      if (Array.isArray(list)) {
-        setSurveys(list);
+  const isSyncingRef = useRef(false);
+  const activeUploadsRef = useRef(new Set());
+  const syncPending = async ({ manual = false } = {}) => {
+    if (isSyncingRef.current) return;
+    if (!navigator.onLine) {
+      if (manual) {
+        notify.info(
+          'Sin conexión a internet',
+          'Sus registros y fotos permanecen protegidos en el dispositivo y se subirán automáticamente al recuperar señal.',
+          { category: 'MODO OFFLINE' }
+        );
       }
-    });
-    refreshFormSchema();
+      return;
+    }
+
+    const allQueued = await getAllPendingSurveys();
+    const queue = allQueued.filter((r) => !activeUploadsRef.current.has(r.client_id || r.id));
+    if (!queue.length) {
+      if (manual && allQueued.length === 0) {
+        notify.success('Todo sincronizado', 'No hay registros pendientes por subir en este dispositivo.', {
+          category: 'SINCRONIZACIÓN',
+        });
+      }
+      return;
+    }
+
+    isSyncingRef.current = true;
+    setSyncingQueue(true);
+    setSyncProgress({ done: 0, total: queue.length });
+    let uploadedNow = 0;
+
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        if (!navigator.onLine) break;
+        const rec = queue[i];
+        const cid = rec.client_id || rec.id;
+
+        setSurveys((prev) =>
+          prev.map((s) => ((s.client_id || s.id) === cid ? { ...s, _isUploading: true } : s))
+        );
+
+        const ok = await uploadSurvey(rec, formConfigRef.current, { checkDuplicate: true });
+        if (ok) {
+          await removePendingSurvey(cid);
+          uploadedNow++;
+          setSyncProgress({ done: uploadedNow, total: queue.length });
+          setSurveys((prev) =>
+            prev.map((s) => ((s.client_id || s.id) === cid ? { ...s, uploaded: true, _isUploading: false } : s))
+          );
+          setLastSavedRecord((prev) =>
+            prev && (prev.client_id || prev.id) === cid
+              ? { ...prev, uploaded: true, _isUploading: false }
+              : prev
+          );
+        } else {
+          setSurveys((prev) =>
+            prev.map((s) => ((s.client_id || s.id) === cid ? { ...s, uploaded: false, _isUploading: false } : s))
+          );
+          break;
+        }
+      }
+    } finally {
+      isSyncingRef.current = false;
+      setSyncingQueue(false);
+    }
+
+    if (uploadedNow > 0) {
+      notify.success(
+        'Sincronización completada',
+        uploadedNow === 1
+          ? 'Se subió 1 registro guardado sin conexión al centro de control ENSING.'
+          : `Se subieron ${uploadedNow} registros guardados sin conexión al centro de control ENSING.`,
+        { category: 'SINCRONIZACIÓN' }
+      );
+      fetchCloudSurveys().then((cloud) => {
+        if (Array.isArray(cloud)) {
+          saveOfflineRecentCache(cloud);
+        }
+      });
+    } else if (manual) {
+      notify.warning(
+        'Conexión inestable',
+        'No se pudo completar la subida ahora. Los registros siguen seguros en el dispositivo y se reintentarán automáticamente.',
+        { category: 'MODO OFFLINE' }
+      );
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    const hydrate = async () => {
+      const pendingLocal = await getAllPendingSurveys();
+      const cachedRecent = getOfflineRecentCache();
+      if (!active) return;
+
+      setSurveys(mergeSurveyLists(pendingLocal, cachedRecent));
+
+      if (navigator.onLine) {
+        refreshFormSchema({ silent: true });
+        const cloud = await fetchCloudSurveys();
+        if (!active) return;
+
+        if (Array.isArray(cloud)) {
+          saveOfflineRecentCache(cloud);
+          const cloudClientIds = new Set(cloud.filter((c) => c?.client_id).map((c) => c.client_id));
+          const latestPending = await getAllPendingSurveys();
+          const stillPending = [];
+          for (const p of latestPending) {
+            const cid = p.client_id || p.id;
+            if (cid && cloudClientIds.has(cid)) {
+              await removePendingSurvey(cid);
+            } else {
+              stillPending.push(p);
+            }
+          }
+          if (!active) return;
+          setSurveys(mergeSurveyLists(stillPending, cloud));
+          if (stillPending.length > 0) {
+            syncPending();
+          }
+        } else if (pendingLocal.length > 0) {
+          syncPending();
+        }
+      }
+    };
+
+    hydrate();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const autoDetectZone = (lat, lng) => {
@@ -318,13 +520,33 @@ export default function App() {
   }, [liveTrackingActive, config?.loggedIn, config?.email, config?.name]);
 
   useEffect(() => {
-    const on = () => setIsOnline(true);
+    const on = () => {
+      setIsOnline(true);
+      syncPending();
+      refreshFormSchema({ silent: true });
+    };
     const off = () => setIsOnline(false);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        syncPending();
+      }
+    };
+
     window.addEventListener('online', on);
     window.addEventListener('offline', off);
+    document.addEventListener('visibilitychange', onVisible);
+
+    const retryInterval = setInterval(() => {
+      if (navigator.onLine) {
+        syncPending();
+      }
+    }, 20000);
+
     return () => {
       window.removeEventListener('online', on);
       window.removeEventListener('offline', off);
+      document.removeEventListener('visibilitychange', onVisible);
+      clearInterval(retryInterval);
     };
   }, []);
 
@@ -333,26 +555,6 @@ export default function App() {
     localStorage.removeItem('campaign_config');
     setConfig(cfg);
   };
-
-  const isSyncingRef = useRef(false);
-  const syncPending = async () => {
-    if (isSyncingRef.current) return;
-    const pending = surveys.filter((s) => !s.uploaded && !s._isUploading);
-    if (!pending.length) return;
-    isSyncingRef.current = true;
-    try {
-      const isSuccess = await uploadSurveysBatch(pending, formConfig);
-      if (isSuccess) {
-        setSurveys((prev) => prev.map((s) => ({ ...s, uploaded: true, _isUploading: false })));
-      }
-    } finally {
-      isSyncingRef.current = false;
-    }
-  };
-
-  useEffect(() => {
-    if (isOnline) syncPending();
-  }, [isOnline]);
 
   const getAccurateGPS = async () => {
     const best = await acquireHighAccuracyGPS({
@@ -461,8 +663,12 @@ export default function App() {
         ? (formData.referencia?.trim() || statusConfig[statusKey]?.label || 'Incidencia en Campo')
         : inferPointReference();
 
+      const clientId = generateClientId();
+      const onlineNow = navigator.onLine;
+
       const newRecord = {
-        id: `local_${Date.now()}`,
+        id: clientId,
+        client_id: clientId,
         project_name: formConfig?.projectName || 'ENSING',
         referencia: refLabel,
         nombre: refLabel,
@@ -482,24 +688,51 @@ export default function App() {
         hasCoords: Boolean(coords.lat && coords.lng),
         ts: timestamp,
         uploaded: false,
-        _isUploading: true,
+        _isUploading: onlineNow,
       };
 
+      // 1. Guardar inmediatamente en IndexedDB ANTES de intentar red (cero pérdida en zonas sin señal)
+      await savePendingSurvey({ ...newRecord, _isUploading: false });
+
       setLastSavedRecord(newRecord);
-      setSurveys((prev) => [newRecord, ...prev]);
+      setSurveys((prev) => [newRecord, ...prev.filter((s) => (s.client_id || s.id) !== clientId)]);
       setStep(3);
 
-      uploadSurvey(newRecord, formConfig)
-        .then((ok) => {
-          setSurveys((prev) =>
-            prev.map((s) => (s.ts === newRecord.ts ? { ...s, uploaded: !!ok, _isUploading: false } : s))
-          );
-        })
-        .catch(() => {
-          setSurveys((prev) =>
-            prev.map((s) => (s.ts === newRecord.ts ? { ...s, _isUploading: false } : s))
-          );
-        });
+      // 2. Si hay señal, transmitir en segundo plano y limpiar de IndexedDB solo al confirmar HTTP 200
+      if (onlineNow) {
+        activeUploadsRef.current.add(clientId);
+        uploadSurvey(newRecord, formConfigRef.current)
+          .then(async (ok) => {
+            if (ok) {
+              await removePendingSurvey(clientId);
+            }
+            setSurveys((prev) =>
+              prev.map((s) =>
+                (s.client_id || s.id) === clientId ? { ...s, uploaded: !!ok, _isUploading: false } : s
+              )
+            );
+            setLastSavedRecord((prev) =>
+              prev && (prev.client_id || prev.id) === clientId
+                ? { ...prev, uploaded: !!ok, _isUploading: false }
+                : prev
+            );
+          })
+          .catch(() => {
+            setSurveys((prev) =>
+              prev.map((s) =>
+                (s.client_id || s.id) === clientId ? { ...s, uploaded: false, _isUploading: false } : s
+              )
+            );
+            setLastSavedRecord((prev) =>
+              prev && (prev.client_id || prev.id) === clientId
+                ? { ...prev, uploaded: false, _isUploading: false }
+                : prev
+            );
+          })
+          .finally(() => {
+            activeUploadsRef.current.delete(clientId);
+          });
+      }
     } catch (err) {
       console.error('Error guardando registro:', err);
       setStep(3);
@@ -509,7 +742,9 @@ export default function App() {
   };
 
   const handleStartCapture = async () => {
-    refreshFormSchema();
+    if (navigator.onLine) {
+      refreshFormSchema({ silent: true });
+    }
     const detectedZone = userCoords ? autoDetectZone(userCoords.lat, userCoords.lng) || '' : '';
     setFormData({
       ...createBlankCapture(),
@@ -562,6 +797,7 @@ export default function App() {
   };
 
   const total = surveys.length;
+  const pendingCount = surveys.filter((s) => !s.uploaded).length;
   const todayCt = countToday(surveys);
   const pctGoal = config ? Math.min(100, Math.round((todayCt / (config.goal || 20)) * 100)) : 0;
   const isInSurvey = step > 0 && step < 3;
@@ -871,7 +1107,7 @@ export default function App() {
                 </span>
                 <button
                   type="button"
-                  onClick={refreshFormSchema}
+                  onClick={() => refreshFormSchema()}
                   className="btn-secondary-hover"
                   style={{
                     display: 'inline-flex',
@@ -890,6 +1126,25 @@ export default function App() {
                   <RefreshCw size={10} className={syncingForm ? 'spin' : ''} />
                   {syncingForm ? 'Sincronizando…' : 'Actualizar formulario'}
                 </button>
+                {offlineReady && (
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      fontSize: '0.63rem',
+                      fontWeight: 600,
+                      color: '#52525b',
+                      background: '#f9fafb',
+                      border: '1px solid #e4e4e7',
+                      padding: '3px 8px',
+                      borderRadius: 2,
+                    }}
+                  >
+                    <HardDrive size={10} />
+                    Listo sin internet
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1027,7 +1282,7 @@ export default function App() {
                 border: '1px solid #e4e4e7',
                 borderRadius: 2,
                 padding: '11px 14px',
-                marginBottom: 14,
+                marginBottom: pendingCount > 0 ? 10 : 14,
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', fontWeight: 600, marginBottom: 7 }}>
@@ -1038,6 +1293,68 @@ export default function App() {
                 <div style={{ height: '100%', width: `${pctGoal}%`, background: '#09090b', borderRadius: 1, transition: 'width 0.4s ease' }} />
               </div>
             </div>
+
+            {pendingCount > 0 && (
+              <div
+                style={{
+                  width: '100%',
+                  background: '#ffffff',
+                  border: '1px solid #e4e4e7',
+                  borderLeft: '2px solid #18181b',
+                  borderRadius: 4,
+                  padding: '10px 13px',
+                  marginBottom: 14,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  textAlign: 'left',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.74rem', fontWeight: 700, color: '#18181b' }}>
+                    <HardDrive size={13} />
+                    <span>
+                      {pendingCount} {pendingCount === 1 ? 'registro guardado en el teléfono' : 'registros guardados en el teléfono'}
+                    </span>
+                  </div>
+                  <p style={{ margin: '2px 0 0', fontSize: '0.67rem', color: '#71717a', lineHeight: 1.35 }}>
+                    {syncingQueue
+                      ? `Subiendo ${syncProgress.done} de ${Math.max(syncProgress.total, pendingCount)} registros…`
+                      : isOnline
+                        ? 'Señal recuperada · Listo para sincronizar con ENSING.'
+                        : 'Se subirán automáticamente al recuperar conexión.'}
+                  </p>
+                </div>
+                {isOnline && (
+                  <button
+                    type="button"
+                    disabled={syncingQueue}
+                    onClick={() => syncPending({ manual: true })}
+                    className="btn-secondary-hover"
+                    style={{
+                      flexShrink: 0,
+                      height: 30,
+                      padding: '0 10px',
+                      borderRadius: 4,
+                      border: '1px solid #18181b',
+                      background: syncingQueue ? '#f4f4f5' : '#18181b',
+                      color: syncingQueue ? '#71717a' : '#ffffff',
+                      fontSize: '0.68rem',
+                      fontWeight: 600,
+                      cursor: syncingQueue ? 'default' : 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <RefreshCw size={11} className={syncingQueue ? 'spin' : ''} />
+                    <span>{syncingQueue ? 'Subiendo…' : 'Subir ahora'}</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
@@ -1511,11 +1828,15 @@ export default function App() {
             >
               {saving ? (
                 <>
-                  <Zap size={14} /> TRANSMITIENDO A ENSING…
+                  <Zap size={14} /> {isOnline ? 'TRANSMITIENDO A ENSING…' : 'GUARDANDO EN DISPOSITIVO…'}
+                </>
+              ) : isOnline ? (
+                <>
+                  <Send size={14} strokeWidth={2.2} /> ENVIAR REGISTRO EN TIEMPO REAL
                 </>
               ) : (
                 <>
-                  <Send size={14} strokeWidth={2.2} /> ENVIAR REGISTRO EN TIEMPO REAL
+                  <HardDrive size={14} strokeWidth={2.2} /> GUARDAR EN DISPOSITIVO (SIN INTERNET)
                 </>
               )}
             </button>
@@ -1524,7 +1845,12 @@ export default function App() {
 
       /* PASO 3 · CONFIRMACIÓN */
       case 3: {
-        const rec = lastSavedRecord;
+        const rec =
+          (lastSavedRecord &&
+            surveys.find((s) => (s.client_id || s.id) === (lastSavedRecord.client_id || lastSavedRecord.id))) ||
+          lastSavedRecord;
+        const isUploaded = Boolean(rec?.uploaded);
+        const isSendingNow = Boolean(rec?._isUploading) && isOnline;
         const stConf = statusConfig[rec?.status || 'seguimiento'];
         const answeredCount = Object.values(rec?.answers || {}).filter((v) =>
           Array.isArray(v) ? v.length > 0 : v !== '' && v !== null && v !== undefined
@@ -1545,14 +1871,28 @@ export default function App() {
                 margin: '10px auto 12px',
               }}
             >
-              <CheckCircle2 size={24} color="#18181b" strokeWidth={2} />
+              {isUploaded ? (
+                <CheckCircle2 size={24} color="#18181b" strokeWidth={2} />
+              ) : isSendingNow ? (
+                <RefreshCw size={22} color="#18181b" className="spin" />
+              ) : (
+                <HardDrive size={22} color="#18181b" strokeWidth={2} />
+              )}
             </div>
 
-            <h1 style={{ fontSize: '1.12rem', fontWeight: 700, color: '#09090b', margin: '0 0 4px' }}>
-              Registro Sincronizado
+            <h1 style={{ fontSize: '1.1rem', fontWeight: 700, color: '#09090b', margin: '0 0 4px' }}>
+              {isUploaded
+                ? 'Registro Sincronizado'
+                : isSendingNow
+                  ? 'Transmitiendo a ENSING…'
+                  : 'Guardado en el Dispositivo'}
             </h1>
-            <p style={{ fontSize: '0.74rem', color: '#71717a', margin: '0 0 16px', maxWidth: 320, textAlign: 'center' }}>
-              Los datos fueron transmitidos en tiempo real al centro de control ENSING.
+            <p style={{ fontSize: '0.74rem', color: '#71717a', margin: '0 0 16px', maxWidth: 330, textAlign: 'center', lineHeight: 1.45 }}>
+              {isUploaded
+                ? 'Los datos fueron transmitidos en tiempo real al centro de control ENSING.'
+                : isSendingNow
+                  ? 'Respaldado de forma segura en el teléfono mientras se confirma la recepción.'
+                  : 'Sin señal de internet. Sus respuestas, fotos y GPS quedaron protegidos en el teléfono y se subirán automáticamente al recuperar conexión.'}
             </p>
 
             <div
@@ -1600,6 +1940,17 @@ export default function App() {
                 <span style={{ fontFamily: 'monospace', fontSize: '0.72rem', color: '#3f3f46' }}>
                   {rec?.hasCoords ? `${Number(rec.lat).toFixed(5)}, ${Number(rec.lng).toFixed(5)}` : 'Sin señal GPS'}
                 </span>
+              </div>
+
+              <div style={S.receiptRow}>
+                <span style={{ color: '#71717a' }}>Estado de envío</span>
+                <strong style={{ color: '#18181b', fontSize: '0.72rem' }}>
+                  {isUploaded
+                    ? 'Sincronizado en la nube'
+                    : isSendingNow
+                      ? 'Enviando…'
+                      : 'Guardado local (pendiente de señal)'}
+                </strong>
               </div>
 
               <div style={{ ...S.receiptRow, marginBottom: 0, paddingBottom: 0, borderBottom: 'none' }}>
@@ -1791,8 +2142,12 @@ export default function App() {
               }}
             >
               <span style={{ width: 6, height: 6, borderRadius: '50%', background: isOnline ? '#16a34a' : '#a1a1aa' }} />
-              <span>{isOnline ? 'EN LÍNEA' : 'OFFLINE'}</span>
-              {total > 0 && <span style={{ color: '#71717a', fontVariantNumeric: 'tabular-nums' }}>· {total}</span>}
+              <span>{isOnline ? 'EN LÍNEA' : 'SIN SEÑAL'}</span>
+              {pendingCount > 0 ? (
+                <span style={{ color: '#18181b', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>· {pendingCount} pend.</span>
+              ) : (
+                total > 0 && <span style={{ color: '#71717a', fontVariantNumeric: 'tabular-nums' }}>· {total}</span>
+              )}
             </span>
 
             <button
@@ -1828,8 +2183,55 @@ export default function App() {
               exit={{ height: 0, opacity: 0 }}
               style={S.offlineBanner}
             >
-              <WifiOff size={13} />
-              <span>Sin conexión — sincronización pendiente</span>
+              <WifiOff size={13} style={{ flexShrink: 0 }} />
+              <span>
+                Modo sin internet · Los registros y fotos se guardan en el dispositivo
+                {pendingCount > 0 ? ` (${pendingCount} ${pendingCount === 1 ? 'pendiente' : 'pendientes'})` : ''}
+              </span>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {isOnline && (pendingCount > 0 || syncingQueue) && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              style={S.syncBanner}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                {syncingQueue ? (
+                  <RefreshCw size={12} className="spin" style={{ flexShrink: 0 }} />
+                ) : (
+                  <CloudUpload size={13} style={{ flexShrink: 0 }} />
+                )}
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {syncingQueue
+                    ? `Sincronizando ${syncProgress.done}/${Math.max(syncProgress.total, pendingCount)} registros guardados…`
+                    : `${pendingCount} ${pendingCount === 1 ? 'registro pendiente' : 'registros pendientes'} por subir`}
+                </span>
+              </div>
+              {!syncingQueue && (
+                <button
+                  type="button"
+                  onClick={() => syncPending({ manual: true })}
+                  style={{
+                    flexShrink: 0,
+                    height: 24,
+                    padding: '0 9px',
+                    borderRadius: 4,
+                    border: '1px solid #d4d4d8',
+                    background: '#ffffff',
+                    color: '#18181b',
+                    fontSize: '0.66rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Sincronizar ahora
+                </button>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -2019,12 +2421,23 @@ export default function App() {
               surveys={surveys}
               config={config}
               formConfig={formConfig}
+              isOnline={isOnline}
+              syncingQueue={syncingQueue}
+              syncProgress={syncProgress}
               onClose={() => setShowAdmin(false)}
               onExport={exportDataCSV}
-              onClearAll={() => setSurveys([])}
+              onClearAll={() => {
+                clearOfflineRecentCache();
+                setSurveys((prev) => prev.filter((s) => !s.uploaded));
+                notify.info(
+                  'Historial local limpiado',
+                  'Se limpió el historial ya sincronizado. Los registros pendientes sin subir permanecen protegidos.',
+                  { category: 'ALMACENAMIENTO' }
+                );
+              }}
               onUpdateConfig={persistConfig}
-              onSyncPending={syncPending}
-              onRefreshForm={refreshFormSchema}
+              onSyncPending={() => syncPending({ manual: true })}
+              onRefreshForm={() => refreshFormSchema()}
               onLogout={() => persistConfig({ ...config, loggedIn: false })}
               theme={t}
             />
@@ -2058,11 +2471,26 @@ const S = {
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    fontSize: '0.72rem',
+    fontSize: '0.7rem',
     fontWeight: 600,
     padding: '7px 14px',
     background: '#f4f4f5',
     borderBottom: '1px solid #e4e4e7',
+    color: '#18181b',
+    flexShrink: 0,
+    textAlign: 'center',
+  },
+  syncBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    fontSize: '0.7rem',
+    fontWeight: 600,
+    padding: '7px 14px',
+    background: '#ffffff',
+    borderBottom: '1px solid #e4e4e7',
+    borderLeft: '2px solid #18181b',
     color: '#18181b',
     flexShrink: 0,
   },
