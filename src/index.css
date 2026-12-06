@@ -239,6 +239,14 @@ table {
   gap: 10px;
   pointer-events: none;
 }
+.map-filters-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  pointer-events: none;
+  max-width: 100%;
+}
 .map-operator-filter {
   pointer-events: auto;
   background: #ffffff;
@@ -247,9 +255,10 @@ table {
   padding: 6px 10px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
   flex-shrink: 0;
+  max-width: 100%;
 }
 .map-controls-bar {
   pointer-events: auto;
@@ -296,6 +305,25 @@ table {
   display: grid;
   grid-template-columns: 1fr;
   gap: 5px;
+}
+.table-filters-unified {
+  display: grid;
+  grid-template-columns: minmax(185px, 1fr) minmax(205px, 1fr) minmax(320px, 1.5fr);
+  gap: 10px;
+  align-items: end;
+}
+.date-range-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+@media (max-width: 960px) {
+  .table-filters-unified {
+    grid-template-columns: 1fr 1fr;
+  }
+  .table-filter-search-cell {
+    grid-column: 1 / -1;
+  }
 }
 .classification-row {
   display: grid;
@@ -402,12 +430,21 @@ table {
     align-items: stretch;
     gap: 6px;
   }
+  .map-filters-left {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    width: 100%;
+  }
   .map-operator-filter {
     width: 100%;
-    padding: 5px 10px;
+    padding: 5px 8px;
+    min-width: 0;
+    box-sizing: border-box;
   }
   .map-operator-filter select {
     width: 100%;
+    min-width: 0;
   }
   .map-controls-bar {
     width: 100%;
@@ -532,6 +569,12 @@ table {
     line-height: 34px !important;
     font-size: 16px !important;
   }
+  .table-filters-unified {
+    grid-template-columns: 1fr;
+  }
+  .table-filter-search-cell {
+    grid-column: span 1;
+  }
 }
 
 @media (max-width: 560px) {
@@ -554,6 +597,62 @@ table {
   .field-id-grid {
     grid-template-columns: 1fr;
   }
+  .date-range-pair {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Etiqueta flotante dinámica sobre cada punto de encuesta en el mapa */
+.survey-pin-wrapper {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+.survey-pin-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  box-sizing: border-box;
+}
+.survey-pin-tag {
+  position: absolute;
+  bottom: 19px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.96);
+  color: #09090b;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.15;
+  padding: 3px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(9, 9, 11, 0.35);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.32);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 175px;
+  pointer-events: auto;
+  z-index: 5;
+}
+.survey-pin-tag::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border-width: 4px 4px 0 4px;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.96) transparent transparent transparent;
+}
+.survey-pin-tag-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Marcador Ejecutivo: Operador en Tiempo Real */

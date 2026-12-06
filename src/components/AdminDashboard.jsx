@@ -4,7 +4,7 @@ import {
   UserPlus, Eye, EyeOff, Clock, Navigation, Home, X, Search,
   Layers, Compass, Upload, FileSpreadsheet,
   Trash2, Sliders, Crosshair, Map as MapIcon, Menu, Camera, Download,
-  PanelLeftClose, PanelLeftOpen
+  PanelLeftClose, PanelLeftOpen, Calendar, RotateCcw, Tag
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import L from 'leaflet';
@@ -58,6 +58,46 @@ const formatAnswerText = (val) => {
   return String(val);
 };
 
+const toLocalYMD = (dateLike) => {
+  if (!dateLike) return '';
+  const str = String(dateLike).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const d = new Date(str);
+  if (isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+const escapeHtml = (str) =>
+  String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const getSurveyMapLabel = (survey, fieldKey, statusConfig) => {
+  if (!survey || !fieldKey || fieldKey === 'none') return '';
+  let raw = '';
+  if (fieldKey === 'sys_referencia') {
+    raw = survey.referencia || survey.nombre || '';
+  } else if (fieldKey === 'sys_status') {
+    const stKey = normalizeStatusKey(survey.status || survey.resultado_voto);
+    raw = statusConfig?.[stKey]?.label || stKey || '';
+  } else if (fieldKey === 'sys_operator') {
+    raw = survey.encuestador || '';
+  } else if (fieldKey === 'sys_zona') {
+    raw = survey.zona || '';
+  } else if (fieldKey.startsWith('q:')) {
+    const qId = fieldKey.slice(2);
+    const val = survey.answers?.[qId];
+    if (isPhotoValue(val)) return '';
+    raw = formatAnswerText(val);
+  }
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  return clean.length > 28 ? `${clean.slice(0, 27)}…` : clean;
+};
+
 export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout, onSwitchToFieldView }) {
   const [activeTab, setActiveTab] = useState('map'); // 'map' | 'builder' | 'stats' | 'users'
   const [surveys, setSurveys] = useState([]);
@@ -68,12 +108,19 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
   // Filtros mapa
   const [filterStatus, setFilterStatus] = useState('all');
   const [filterEncuestador, setFilterEncuestador] = useState('all');
+  const [mapLabelField, setMapLabelField] = useState(() => {
+    try {
+      return localStorage.getItem('ensing_map_label_field') || 'none';
+    } catch {
+      return 'none';
+    }
+  });
   const [selectedPoint, setSelectedPoint] = useState(null);
 
-  // Filtros tabla
+  // Filtros tabla (lista dinámica de todos los campos y preguntas)
   const [tableSearch, setTableSearch] = useState('');
-  const [tableFilterStatus, setTableFilterStatus] = useState('all');
-  const [tableFilterEncuestador, setTableFilterEncuestador] = useState('all');
+  const [activeFilters, setActiveFilters] = useState({});
+  const [selectedFilterField, setSelectedFilterField] = useState('');
 
   // Modal usuario
   const [showUserModal, setShowUserModal] = useState(false);
@@ -143,6 +190,29 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     () => getRealQuestions(formConfig?.questions),
     [formConfig?.questions]
   );
+
+  const mapLabelableQuestions = useMemo(
+    () => activeQuestions.filter((q) => q.type !== 'photo'),
+    [activeQuestions]
+  );
+
+  const handleMapLabelFieldChange = (nextKey) => {
+    setMapLabelField(nextKey);
+    try {
+      localStorage.setItem('ensing_map_label_field', nextKey);
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!mapLabelField || mapLabelField === 'none' || mapLabelField.startsWith('sys_')) return;
+    if (mapLabelField.startsWith('q:')) {
+      const qId = mapLabelField.slice(2);
+      const exists = mapLabelableQuestions.some((q) => q.id === qId);
+      if (!exists) {
+        handleMapLabelFieldChange('none');
+      }
+    }
+  }, [mapLabelableQuestions, mapLabelField]);
 
   const loadData = async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
@@ -464,23 +534,29 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       const stKey = normalizeStatusKey(s.status || s.resultado_voto);
       const conf = statusConfig[stKey] || statusConfig.seguimiento;
       const isWhite = stKey === 'ausente';
+      const labelText = getSurveyMapLabel(s, mapLabelField, statusConfig);
+
+      const labelHtml = labelText
+        ? `<div class="survey-pin-tag" title="${escapeHtml(labelText)}">
+             <span style="width:6px;height:6px;border-radius:50%;background:${conf.color};border:1px solid ${conf.border};flex-shrink:0;"></span>
+             <span class="survey-pin-tag-text">${escapeHtml(labelText)}</span>
+           </div>`
+        : '';
 
       const customIcon = L.divIcon({
         className: 'custom-map-pin',
         html: `
-          <div style="
-            width: 14px;
-            height: 14px;
-            border-radius: 50%;
-            background: ${conf.color};
-            border: 2px solid ${isWhite ? '#0a0a0a' : '#ffffff'};
-            box-shadow: 0 1px 4px rgba(0,0,0,0.45);
-            cursor: pointer;
-          "></div>
+          <div class="survey-pin-wrapper">
+            ${labelHtml}
+            <div class="survey-pin-dot" style="
+              background: ${conf.color};
+              border: 2px solid ${isWhite ? '#0a0a0a' : '#ffffff'};
+            "></div>
+          </div>
         `,
         iconSize: [14, 14],
         iconAnchor: [7, 7],
-        popupAnchor: [0, -10],
+        popupAnchor: labelText ? [0, -34] : [0, -10],
       });
 
       const marker = L.marker([s.lat, s.lng], { icon: customIcon });
@@ -557,7 +633,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       mapInstanceRef.current.fitBounds(bounds, { padding: [45, 45], maxZoom: 17 });
       initialFittedRef.current = true;
     }
-  }, [surveys, filterStatus, filterEncuestador, statusConfig, formConfig]);
+  }, [surveys, filterStatus, filterEncuestador, statusConfig, formConfig, mapLabelField]);
 
   // Sondeo de operadores en vivo cada 4 segundos
   useEffect(() => {
@@ -831,13 +907,274 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       .sort((a, b) => b.total - a.total);
   }, [encuestadores, surveys, liveEncuestadores, allClassifications, visibleClassifications]);
 
+  const availableFilterFields = useMemo(() => {
+    const distinctZonas = Array.from(
+      new Set(surveys.map((s) => (s.zona || '').trim()).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+
+    const systemFields = [
+      {
+        key: 'sys_date',
+        group: 'system',
+        label: 'Fecha / Hora de captura',
+        kind: 'date_range',
+      },
+      {
+        key: 'sys_status',
+        group: 'system',
+        label: 'Clasificación',
+        kind: 'select',
+        options: visibleClassifications.map((c) => ({ value: c.id, label: c.label })),
+      },
+      {
+        key: 'sys_operator',
+        group: 'system',
+        label: 'Operador',
+        kind: 'select',
+        options: encuestadoresStats.map((e) => ({ value: e.nombre, label: e.nombre })),
+      },
+      {
+        key: 'sys_zona',
+        group: 'system',
+        label: 'Zona / Sector',
+        kind: 'text',
+        suggestions: distinctZonas,
+      },
+    ];
+
+    const questionFields = activeQuestions.map((q) => {
+      if (q.type === 'date') {
+        return {
+          key: `q:${q.id}`,
+          group: 'question',
+          question: q,
+          label: q.label,
+          kind: 'date_range',
+        };
+      }
+      if (q.type === 'photo') {
+        return {
+          key: `q:${q.id}`,
+          group: 'question',
+          question: q,
+          label: q.label,
+          kind: 'photo',
+          options: [
+            { value: 'with_photo', label: 'Con fotografía' },
+            { value: 'without_photo', label: 'Sin fotografía' },
+          ],
+        };
+      }
+      if (q.type === 'yes_no') {
+        return {
+          key: `q:${q.id}`,
+          group: 'question',
+          question: q,
+          label: q.label,
+          kind: 'select',
+          options: [
+            { value: 'Sí', label: 'Sí' },
+            { value: 'No', label: 'No' },
+          ],
+        };
+      }
+      if (q.type === 'scale') {
+        return {
+          key: `q:${q.id}`,
+          group: 'question',
+          question: q,
+          label: q.label,
+          kind: 'select',
+          options: ['5', '4', '3', '2', '1'].map((n) => ({ value: n, label: `${n} / 5` })),
+        };
+      }
+
+      const seen = new Set();
+      const vals = [];
+      if (Array.isArray(q.options)) {
+        q.options.forEach((opt) => {
+          const clean = String(opt || '').trim();
+          if (clean && !seen.has(clean.toLowerCase())) {
+            seen.add(clean.toLowerCase());
+            vals.push(clean);
+          }
+        });
+      }
+      surveys.forEach((s) => {
+        const raw = s.answers?.[q.id];
+        if (raw === null || raw === undefined || raw === '' || isPhotoValue(raw)) return;
+        const arr = Array.isArray(raw) ? raw : [raw];
+        arr.forEach((item) => {
+          const clean = String(item || '').trim();
+          if (clean && !seen.has(clean.toLowerCase()) && vals.length < 80) {
+            seen.add(clean.toLowerCase());
+            vals.push(clean);
+          }
+        });
+      });
+
+      if (q.type === 'single_choice' || q.type === 'multi_choice') {
+        return {
+          key: `q:${q.id}`,
+          group: 'question',
+          question: q,
+          label: q.label,
+          kind: 'select',
+          options: vals.map((v) => ({ value: v, label: v })),
+        };
+      }
+
+      return {
+        key: `q:${q.id}`,
+        group: 'question',
+        question: q,
+        label: q.label,
+        kind: 'text',
+        suggestions: vals,
+      };
+    });
+
+    return [...questionFields, ...systemFields];
+  }, [activeQuestions, visibleClassifications, encuestadoresStats, surveys]);
+
+  const filterFieldMap = useMemo(() => {
+    const map = {};
+    availableFilterFields.forEach((f) => {
+      map[f.key] = f;
+    });
+    return map;
+  }, [availableFilterFields]);
+
+  // Sincronizar selección y limpiar filtros huérfanos si se modifican o eliminan preguntas
+  useEffect(() => {
+    const validKeys = new Set(availableFilterFields.map((f) => f.key));
+    setActiveFilters((prev) => {
+      let changed = false;
+      const next = {};
+      Object.entries(prev).forEach(([k, v]) => {
+        if (validKeys.has(k)) next[k] = v;
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+
+    if (!selectedFilterField || !validKeys.has(selectedFilterField)) {
+      const firstDateField = availableFilterFields.find((f) => f.kind === 'date_range');
+      setSelectedFilterField(firstDateField?.key || availableFilterFields[0]?.key || 'sys_date');
+    }
+  }, [availableFilterFields, selectedFilterField]);
+
+  const updateFilterValue = (fieldKey, value) => {
+    if (!fieldKey) return;
+    setActiveFilters((prev) => {
+      const next = { ...prev };
+      const isEmpty =
+        value === '' ||
+        value === null ||
+        value === undefined ||
+        (typeof value === 'object' && !value.from && !value.to);
+      if (isEmpty) {
+        delete next[fieldKey];
+      } else {
+        next[fieldKey] = value;
+      }
+      return next;
+    });
+  };
+
+  const clearAllTableFilters = () => {
+    setTableSearch('');
+    setActiveFilters({});
+  };
+
+  const activeFilterChips = useMemo(() => {
+    const chips = [];
+    Object.entries(activeFilters).forEach(([key, val]) => {
+      const def = filterFieldMap[key];
+      if (!def) return;
+      let displayValue = '';
+      if (def.kind === 'date_range') {
+        const { from, to } = val || {};
+        if (from && to) displayValue = `${from} → ${to}`;
+        else if (from) displayValue = `Desde ${from}`;
+        else if (to) displayValue = `Hasta ${to}`;
+      } else if (def.kind === 'select' || def.kind === 'photo') {
+        const matchOpt = (def.options || []).find((o) => o.value === val);
+        displayValue = matchOpt?.label || String(val);
+      } else {
+        displayValue = String(val).trim();
+      }
+      if (displayValue) {
+        chips.push({ key, label: def.label, displayValue });
+      }
+    });
+    return chips;
+  }, [activeFilters, filterFieldMap]);
+
+  const totalActiveFiltersCount = activeFilterChips.length + (tableSearch.trim() ? 1 : 0);
+
   const filteredTableSurveys = useMemo(() => {
-    const q = tableSearch.toLowerCase().trim();
+    const qText = tableSearch.toLowerCase().trim();
+    const filterEntries = Object.entries(activeFilters);
+
     return surveys.filter((s) => {
-      const st = normalizeStatusKey(s.status || s.resultado_voto);
-      if (tableFilterStatus !== 'all' && st !== tableFilterStatus) return false;
-      if (tableFilterEncuestador !== 'all' && (s.encuestador || '').toLowerCase() !== tableFilterEncuestador.toLowerCase()) return false;
-      if (!q) return true;
+      for (const [key, fv] of filterEntries) {
+        const def = filterFieldMap[key];
+        if (!def) continue;
+
+        if (key === 'sys_status') {
+          const st = normalizeStatusKey(s.status || s.resultado_voto);
+          if (st !== fv) return false;
+        } else if (key === 'sys_operator') {
+          if ((s.encuestador || '').toLowerCase() !== String(fv).toLowerCase()) return false;
+        } else if (key === 'sys_zona') {
+          const target = String(fv).trim().toLowerCase();
+          if (target && !(s.zona || '').toLowerCase().includes(target)) return false;
+        } else if (key === 'sys_date') {
+          const from = fv?.from || '';
+          const to = fv?.to || '';
+          if (from || to) {
+            const recYmd = toLocalYMD(s.ts || s.created_at);
+            if (!recYmd) return false;
+            if (from && recYmd < from) return false;
+            if (to && recYmd > to) return false;
+          }
+        } else if (def.question) {
+          const question = def.question;
+          const rawAns = s.answers?.[question.id];
+
+          if (question.type === 'date') {
+            const from = fv?.from || '';
+            const to = fv?.to || '';
+            if (from || to) {
+              const ansYmd = toLocalYMD(rawAns);
+              if (!ansYmd) return false;
+              if (from && ansYmd < from) return false;
+              if (to && ansYmd > to) return false;
+            }
+          } else if (question.type === 'photo') {
+            if (fv === 'with_photo' && !isPhotoValue(rawAns)) return false;
+            if (fv === 'without_photo' && isPhotoValue(rawAns)) return false;
+          } else if (question.type === 'multi_choice') {
+            const target = String(fv).trim().toLowerCase();
+            if (Array.isArray(rawAns)) {
+              if (!rawAns.some((item) => String(item).trim().toLowerCase() === target)) return false;
+            } else if (String(rawAns || '').trim().toLowerCase() !== target) {
+              return false;
+            }
+          } else if (question.type === 'single_choice' || question.type === 'yes_no') {
+            const target = String(fv).trim().toLowerCase();
+            if (String(rawAns || '').trim().toLowerCase() !== target) return false;
+          } else if (question.type === 'scale') {
+            if (String(Number(rawAns)) !== String(fv)) return false;
+          } else {
+            const target = String(fv).trim().toLowerCase();
+            if (target && !formatAnswerText(rawAns).toLowerCase().includes(target)) return false;
+          }
+        }
+      }
+
+      if (!qText) return true;
       const hay = [
         s.referencia,
         s.encuestador,
@@ -848,14 +1185,31 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
         .filter(Boolean)
         .join(' ')
         .toLowerCase();
-      return hay.includes(q);
+      return hay.includes(qText);
     });
-  }, [surveys, tableSearch, tableFilterStatus, tableFilterEncuestador]);
+  }, [surveys, tableSearch, activeFilters, filterFieldMap]);
 
   const handleExportExcel = () => {
     const ok = exportSurveysToExcel(surveys, statsCounts, encuestadoresStats, formConfig);
     if (ok) {
       notify.success('Reporte Excel descargado', 'Se generó el archivo corporativo .xlsx con los registros y analíticas.', { category: 'EXPORTACIÓN' });
+    }
+  };
+
+  const handleExportFilteredExcel = () => {
+    const fCounts = {};
+    allClassifications.forEach((c) => { fCounts[c.id] = 0; });
+    filteredTableSurveys.forEach((s) => {
+      const key = normalizeStatusKey(s.status || s.resultado_voto);
+      fCounts[key] = (fCounts[key] || 0) + 1;
+    });
+    const ok = exportSurveysToExcel(filteredTableSurveys, fCounts, encuestadoresStats, formConfig);
+    if (ok) {
+      notify.success(
+        'Excel filtrado descargado',
+        `Se exportaron ${filteredTableSurveys.length} ${filteredTableSurveys.length === 1 ? 'registro filtrado' : 'registros filtrados'}.`,
+        { category: 'EXPORTACIÓN' }
+      );
     }
   };
 
@@ -1549,29 +1903,73 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
 
             {/* Controles superiores unificados (sin superposiciones en celular) */}
             <div className="map-top-overlay">
-              {/* Selector de Operador */}
-              <div className="map-operator-filter">
-                <Filter size={12} color="#52525b" style={{ flexShrink: 0 }} />
-                <select
-                  value={filterEncuestador}
-                  onChange={(e) => setFilterEncuestador(e.target.value)}
+              <div className="map-filters-left">
+                {/* Selector de Operador */}
+                <div className="map-operator-filter">
+                  <Filter size={12} color="#52525b" style={{ flexShrink: 0 }} />
+                  <select
+                    value={filterEncuestador}
+                    onChange={(e) => setFilterEncuestador(e.target.value)}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: '#09090b',
+                      fontSize: '0.75rem',
+                      fontWeight: 600,
+                      outline: 'none',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <option value="all">Todos los operadores</option>
+                    {Array.from(new Set(surveys.map((s) => s.encuestador).filter(Boolean))).map((enc) => (
+                      <option key={enc} value={enc}>
+                        {enc}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Selector dinámico de Etiqueta flotante sobre los puntos del mapa */}
+                <div
+                  className="map-operator-filter"
                   style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: '#09090b',
-                    fontSize: '0.75rem',
-                    fontWeight: 600,
-                    outline: 'none',
-                    cursor: 'pointer',
+                    borderColor: mapLabelField !== 'none' ? '#18181b' : '#d4d4d8',
                   }}
                 >
-                  <option value="all">Todos los operadores</option>
-                  {Array.from(new Set(surveys.map((s) => s.encuestador).filter(Boolean))).map((enc) => (
-                    <option key={enc} value={enc}>
-                      {enc}
-                    </option>
-                  ))}
-                </select>
+                  <Tag size={12} color={mapLabelField !== 'none' ? '#09090b' : '#52525b'} style={{ flexShrink: 0 }} />
+                  <select
+                    aria-label="Etiqueta visible sobre cada punto del mapa"
+                    value={mapLabelField}
+                    onChange={(e) => handleMapLabelFieldChange(e.target.value)}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: '#09090b',
+                      fontSize: '0.75rem',
+                      fontWeight: 600,
+                      outline: 'none',
+                      cursor: 'pointer',
+                      maxWidth: 210,
+                    }}
+                  >
+                    <option value="none">Etiqueta en mapa: Ninguna</option>
+                    {mapLabelableQuestions.length > 0 && (
+                      <optgroup label={`Preguntas (${mapLabelableQuestions.length})`}>
+                        {mapLabelableQuestions.map((q) => (
+                          <option key={q.id} value={`q:${q.id}`}>
+                            {q.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="Datos del punto">
+                      <option value="sys_referencia">Referencia / Punto</option>
+                      <option value="sys_status">Clasificación</option>
+                      <option value="sys_operator">Operador</option>
+                      <option value="sys_zona">Zona / Sector</option>
+                    </optgroup>
+                  </select>
+                </div>
               </div>
 
               {/* Controles de Mapa */}
@@ -2274,7 +2672,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
 
               {/* Base de Datos Maestra */}
               <div style={S.card}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
                   <div>
                     <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 3 }}>
                       Auditoría y Trazabilidad
@@ -2284,36 +2682,332 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
                     </h3>
                     <p style={{ margin: '2px 0 0', fontSize: '0.73rem', color: '#71717a' }}>
                       Mostrando {filteredTableSurveys.length} de {surveys.length} registros
+                      {totalActiveFiltersCount > 0 && (
+                        <span style={{ color: '#18181b', fontWeight: 600 }}>
+                          {' '}· {totalActiveFiltersCount} {totalActiveFiltersCount === 1 ? 'filtro activo' : 'filtros activos'}
+                        </span>
+                      )}
                     </p>
                   </div>
-                </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10, marginBottom: 14 }}>
-                  <div style={{ position: 'relative' }}>
-                    <Search size={13} color="#71717a" style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }} />
-                    <input
-                      type="text"
-                      placeholder="Buscar en registros o respuestas..."
-                      value={tableSearch}
-                      onChange={(e) => setTableSearch(e.target.value)}
-                      style={{ ...S.filterInput, paddingLeft: 33 }}
-                    />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                    {totalActiveFiltersCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={clearAllTableFilters}
+                        className="btn-secondary-hover"
+                        style={S.headerBtn}
+                      >
+                        <RotateCcw size={12} />
+                        <span>Limpiar filtros</span>
+                      </button>
+                    )}
+
+                    {totalActiveFiltersCount > 0 && filteredTableSurveys.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleExportFilteredExcel}
+                        className="btn-secondary-hover"
+                        style={S.headerBtn}
+                      >
+                        <FileSpreadsheet size={12} />
+                        <span>Exportar filtrados ({filteredTableSurveys.length})</span>
+                      </button>
+                    )}
                   </div>
-
-                  <select value={tableFilterStatus} onChange={(e) => setTableFilterStatus(e.target.value)} style={S.filterInput}>
-                    <option value="all">Clasificación: Todas</option>
-                    {visibleClassifications.map((c) => (
-                      <option key={c.id} value={c.id}>{c.label}</option>
-                    ))}
-                  </select>
-
-                  <select value={tableFilterEncuestador} onChange={(e) => setTableFilterEncuestador(e.target.value)} style={S.filterInput}>
-                    <option value="all">Operador: Todos</option>
-                    {encuestadoresStats.map((e) => (
-                      <option key={e.email || e.nombre} value={e.nombre}>{e.nombre}</option>
-                    ))}
-                  </select>
                 </div>
+
+                {/* Barra unificada: búsqueda + selector dinámico de TODOS los campos/preguntas + valor adaptativo */}
+                {(() => {
+                  const activeField = filterFieldMap[selectedFilterField] || availableFilterFields[0];
+                  const curVal = activeField ? activeFilters[activeField.key] : '';
+                  const questionFieldsList = availableFilterFields.filter((f) => f.group === 'question');
+                  const systemFieldsList = availableFilterFields.filter((f) => f.group === 'system');
+
+                  return (
+                    <>
+                      <div className="table-filters-unified" style={{ marginBottom: activeFilterChips.length > 0 ? 10 : 14 }}>
+                        <div className="table-filter-search-cell">
+                          <label style={S.filterMiniLabel}>Búsqueda rápida</label>
+                          <div style={{ position: 'relative' }}>
+                            <Search size={13} color="#71717a" style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }} />
+                            <input
+                              type="text"
+                              placeholder="Buscar en registros o respuestas..."
+                              value={tableSearch}
+                              onChange={(e) => setTableSearch(e.target.value)}
+                              style={{
+                                ...S.filterInput,
+                                paddingLeft: 33,
+                                borderColor: tableSearch.trim() ? '#18181b' : '#d4d4d8',
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label style={{ ...S.filterMiniLabel, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <Filter size={10} />
+                            <span>Filtrar por campo / pregunta</span>
+                          </label>
+                          <select
+                            value={activeField?.key || ''}
+                            onChange={(e) => setSelectedFilterField(e.target.value)}
+                            style={{
+                              ...S.filterInput,
+                              fontWeight: 600,
+                              borderColor: curVal ? '#18181b' : '#d4d4d8',
+                            }}
+                          >
+                            {questionFieldsList.length > 0 && (
+                              <optgroup label={`Preguntas del formulario (${questionFieldsList.length})`}>
+                                {questionFieldsList.map((f) => (
+                                  <option key={f.key} value={f.key}>
+                                    {f.label}
+                                    {f.kind === 'date_range' ? ' (Desde / Hasta)' : ''}
+                                    {activeFilters[f.key] ? ' ●' : ''}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            <optgroup label="Campos del registro">
+                              {systemFieldsList.map((f) => (
+                                <option key={f.key} value={f.key}>
+                                  {f.label}
+                                  {f.kind === 'date_range' ? ' (Desde / Hasta)' : ''}
+                                  {activeFilters[f.key] ? ' ●' : ''}
+                                </option>
+                              ))}
+                            </optgroup>
+                          </select>
+                        </div>
+
+                        {activeField && (
+                          <div>
+                            {activeField.kind === 'date_range' ? (
+                              <>
+                                <label style={{ ...S.filterMiniLabel, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                  <Calendar size={10} />
+                                  <span>{activeField.label}</span>
+                                </label>
+                                <div className="date-range-pair">
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      height: 36,
+                                      borderRadius: 4,
+                                      border: `1px solid ${typeof curVal === 'object' && curVal?.from ? '#18181b' : '#d4d4d8'}`,
+                                      background: '#ffffff',
+                                      padding: '0 6px 0 8px',
+                                      boxSizing: 'border-box',
+                                      gap: 5,
+                                    }}
+                                  >
+                                    <span style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.04em', flexShrink: 0 }}>
+                                      Desde
+                                    </span>
+                                    <input
+                                      type="date"
+                                      aria-label={`${activeField.label} desde`}
+                                      value={(typeof curVal === 'object' && curVal?.from) || ''}
+                                      max={(typeof curVal === 'object' && curVal?.to) || undefined}
+                                      onChange={(e) =>
+                                        updateFilterValue(activeField.key, {
+                                          from: e.target.value,
+                                          to: (typeof curVal === 'object' && curVal?.to) || '',
+                                        })
+                                      }
+                                      style={{
+                                        border: 'none',
+                                        outline: 'none',
+                                        background: 'transparent',
+                                        width: '100%',
+                                        minWidth: 0,
+                                        height: '100%',
+                                        fontSize: '0.73rem',
+                                        color: '#18181b',
+                                        fontFamily: 'inherit',
+                                      }}
+                                    />
+                                  </div>
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      height: 36,
+                                      borderRadius: 4,
+                                      border: `1px solid ${typeof curVal === 'object' && curVal?.to ? '#18181b' : '#d4d4d8'}`,
+                                      background: '#ffffff',
+                                      padding: '0 6px 0 8px',
+                                      boxSizing: 'border-box',
+                                      gap: 5,
+                                    }}
+                                  >
+                                    <span style={{ fontSize: '0.6rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.04em', flexShrink: 0 }}>
+                                      Hasta
+                                    </span>
+                                    <input
+                                      type="date"
+                                      aria-label={`${activeField.label} hasta`}
+                                      value={(typeof curVal === 'object' && curVal?.to) || ''}
+                                      min={(typeof curVal === 'object' && curVal?.from) || undefined}
+                                      onChange={(e) =>
+                                        updateFilterValue(activeField.key, {
+                                          from: (typeof curVal === 'object' && curVal?.from) || '',
+                                          to: e.target.value,
+                                        })
+                                      }
+                                      style={{
+                                        border: 'none',
+                                        outline: 'none',
+                                        background: 'transparent',
+                                        width: '100%',
+                                        minWidth: 0,
+                                        height: '100%',
+                                        fontSize: '0.73rem',
+                                        color: '#18181b',
+                                        fontFamily: 'inherit',
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              </>
+                            ) : activeField.kind === 'select' || activeField.kind === 'photo' ? (
+                              <>
+                                <label
+                                  title={activeField.label}
+                                  style={{ ...S.filterMiniLabel, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                >
+                                  Valor · {activeField.label}
+                                </label>
+                                <select
+                                  value={typeof curVal === 'string' ? curVal : ''}
+                                  onChange={(e) => updateFilterValue(activeField.key, e.target.value)}
+                                  style={{
+                                    ...S.filterInput,
+                                    borderColor: curVal ? '#18181b' : '#d4d4d8',
+                                  }}
+                                >
+                                  <option value="">Todos los valores</option>
+                                  {(activeField.options || []).map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </>
+                            ) : (
+                              <>
+                                <label
+                                  title={activeField.label}
+                                  style={{ ...S.filterMiniLabel, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                >
+                                  Valor · {activeField.label}
+                                </label>
+                                <input
+                                  type="text"
+                                  list={activeField.suggestions?.length ? `df-list-${activeField.key}` : undefined}
+                                  placeholder={`Filtrar por ${activeField.label.toLowerCase()}...`}
+                                  value={typeof curVal === 'string' ? curVal : ''}
+                                  onChange={(e) => updateFilterValue(activeField.key, e.target.value)}
+                                  style={{
+                                    ...S.filterInput,
+                                    borderColor: typeof curVal === 'string' && curVal.trim() ? '#18181b' : '#d4d4d8',
+                                  }}
+                                />
+                                {activeField.suggestions?.length > 0 && (
+                                  <datalist id={`df-list-${activeField.key}`}>
+                                    {activeField.suggestions.map((opt) => (
+                                      <option key={opt} value={opt} />
+                                    ))}
+                                  </datalist>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Etiquetas de filtros activos combinados (clic para editar, X para quitar) */}
+                      {activeFilterChips.length > 0 && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            gap: 6,
+                            padding: '8px 10px',
+                            marginBottom: 14,
+                            background: '#f9fafb',
+                            border: '1px solid #eaecf0',
+                            borderRadius: 6,
+                          }}
+                        >
+                          <span style={{ fontSize: '0.62rem', fontWeight: 700, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.08em', marginRight: 2 }}>
+                            Filtros activos:
+                          </span>
+                          {activeFilterChips.map((chip) => (
+                            <span
+                              key={chip.key}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                padding: '3px 6px 3px 9px',
+                                borderRadius: 4,
+                                background: '#ffffff',
+                                border: `1px solid ${selectedFilterField === chip.key ? '#18181b' : '#d4d4d8'}`,
+                                fontSize: '0.72rem',
+                                color: '#18181b',
+                              }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setSelectedFilterField(chip.key)}
+                                title="Clic para editar este filtro"
+                                style={{
+                                  border: 'none',
+                                  background: 'transparent',
+                                  padding: 0,
+                                  cursor: 'pointer',
+                                  color: 'inherit',
+                                  font: 'inherit',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                }}
+                              >
+                                <span style={{ color: '#71717a', fontWeight: 600 }}>{chip.label}:</span>
+                                <strong style={{ color: '#09090b', fontWeight: 600 }}>{chip.displayValue}</strong>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Quitar filtro ${chip.label}`}
+                                onClick={() => updateFilterValue(chip.key, '')}
+                                style={{
+                                  width: 18,
+                                  height: 18,
+                                  borderRadius: 3,
+                                  border: 'none',
+                                  background: '#f4f4f5',
+                                  color: '#52525b',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  padding: 0,
+                                }}
+                              >
+                                <X size={11} />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
                 <div className="show-mobile-only" style={{ fontSize: '0.67rem', color: '#71717a', marginBottom: 6 }}>
                   Deslice horizontalmente la tabla para ver todas las columnas.
@@ -2959,6 +3653,15 @@ const S = {
     fontSize: '0.78rem',
     boxSizing: 'border-box',
     outline: 'none',
+  },
+  filterMiniLabel: {
+    display: 'block',
+    fontSize: '0.6rem',
+    fontWeight: 700,
+    textTransform: 'uppercase',
+    letterSpacing: '0.07em',
+    color: '#52525b',
+    marginBottom: 4,
   },
   modalLabel: {
     fontSize: '0.65rem',
