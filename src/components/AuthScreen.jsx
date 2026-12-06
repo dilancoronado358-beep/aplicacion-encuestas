@@ -3,6 +3,7 @@ import { Eye, EyeOff, ShieldCheck, ArrowRight } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { BRAND } from '../constants';
 import { registerEncuestadorCloud, loginUserCloud } from '../services/supabase';
+import { AndroidDownloadButton } from './AndroidDownloadButton';
 
 export function AuthScreen({ onLogin }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register' | 'forgot'
@@ -102,17 +103,9 @@ export function AuthScreen({ onLogin }) {
             ENSING
           </span>
         </div>
-        <span
-          style={{
-            fontSize: '0.59rem',
-            fontWeight: 600,
-            letterSpacing: '0.1em',
-            color: '#71717a',
-            textTransform: 'uppercase',
-          }}
-        >
-          Plataforma Corporativa
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <AndroidDownloadButton variant="header" />
+        </div>
       </div>
 
       {/* Cuerpo Blanco con Logo Oficial ENSING */}

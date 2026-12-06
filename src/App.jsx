@@ -25,6 +25,7 @@ import { AdminPanel } from './components/AdminPanel';
 import { AdminDashboard } from './components/AdminDashboard';
 import { LocationPickerModal } from './components/LocationPickerModal';
 import { PhotoCaptureField } from './components/PhotoCaptureField';
+import { AndroidDownloadButton } from './components/AndroidDownloadButton';
 import { notify } from './components/NotifyProvider';
 import { isPhotoValue } from './services/photoUtils';
 import {
@@ -1380,6 +1381,8 @@ export default function App() {
               <FileText size={15} />
               <span>INICIAR TOMA DE DATOS</span>
             </button>
+
+            <AndroidDownloadButton variant="full" style={{ marginTop: 9 }} />
           </motion.div>
         );
 
@@ -2149,6 +2152,8 @@ export default function App() {
                 total > 0 && <span style={{ color: '#71717a', fontVariantNumeric: 'tabular-nums' }}>· {total}</span>
               )}
             </span>
+
+            <AndroidDownloadButton variant="header" compactMobile style={{ height: 28, padding: '0 8px', fontSize: '0.67rem' }} />
 
             <button
               type="button"

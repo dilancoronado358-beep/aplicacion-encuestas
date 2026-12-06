@@ -31,6 +31,7 @@ import { getAccuracyQuality, calibrateGPSDetailed } from '../services/gpsEngine'
 import { isPhotoValue } from '../services/photoUtils';
 import { exportSurveysToExcel } from '../services/excelExport';
 import { FormBuilder } from './FormBuilder';
+import { AndroidDownloadButton } from './AndroidDownloadButton';
 import { notify, confirmAction } from './NotifyProvider';
 
 const DEFAULT_OPEN_CENTER = [-1.8312, -78.1834];
@@ -1463,6 +1464,8 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
             <span>Vista Operador</span>
           </button>
 
+          <AndroidDownloadButton variant="sidebar" onActionDone={() => setMobileNavOpen(false)} />
+
           <button
             type="button"
             onClick={() => {
@@ -1717,6 +1720,8 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
             >
               Actualizado {lastUpdated.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })}
             </span>
+
+            <AndroidDownloadButton variant="header" compactMobile />
 
             <button
               type="button"

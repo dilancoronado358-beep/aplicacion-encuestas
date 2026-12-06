@@ -6,6 +6,9 @@ import '@fontsource-variable/inter'
 import 'leaflet/dist/leaflet.css'
 import './index.css'
 import { registerSW } from 'virtual:pwa-register'
+import { initPwaInstallListener } from './services/pwaInstall'
+
+initPwaInstallListener()
 
 // Register PWA service worker for full offline capability
 registerSW({
