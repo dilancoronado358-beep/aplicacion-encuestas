@@ -139,6 +139,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
   const tileLayerRef = useRef(null);
   const geojsonLayerRef = useRef(null);
   const accuracyCircleRef = useRef(null);
+  const adminLocationLayerRef = useRef(null);
   const fileInputRef = useRef(null);
   const initialFittedRef = useRef(false);
 
@@ -325,6 +326,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       mapInstanceRef.current = map;
       markersLayerRef.current = L.layerGroup().addTo(map);
       encuestadoresLayerRef.current = L.layerGroup().addTo(map);
+      adminLocationLayerRef.current = L.layerGroup().addTo(map);
 
       map.on('click', () => {
         setSelectedPoint(null);
@@ -338,11 +340,12 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
         navigator.geolocation.getCurrentPosition(
           (pos) => {
             if (!initialFittedRef.current && mapInstanceRef.current) {
-              mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], 14);
+              const zoom = pos.coords.accuracy && pos.coords.accuracy <= 60 ? 17 : 15;
+              mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], zoom);
             }
           },
           () => {},
-          { enableHighAccuracy: false, timeout: 6000, maximumAge: 60000 }
+          { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
         );
       }
     }
@@ -475,13 +478,53 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
 
   const handleLocateAdmin = async () => {
     if (!mapInstanceRef.current) return;
-    const res = await calibrateGPSDetailed({ targetAccuracyMeters: 30, maxWaitMs: 5000, ignoreExisting: true });
+    const res = await calibrateGPSDetailed({ targetAccuracyMeters: 15, maxWaitMs: 9000, ignoreExisting: true });
     if (res.coords) {
-      mapInstanceRef.current.flyTo([res.coords.lat, res.coords.lng], res.coords.accuracy <= 80 ? 17 : 15, {
+      const { lat, lng, accuracy, source } = res.coords;
+      const isApproxNetwork = res.fallbackUsed || source === 'network' || Number(accuracy || 0) > 100;
+      const zoom = Number(accuracy || 999) <= 35 ? 19 : Number(accuracy || 999) <= 100 ? 17 : 15;
+
+      if (adminLocationLayerRef.current) {
+        adminLocationLayerRef.current.clearLayers();
+        if (accuracy && accuracy > 15) {
+          L.circle([lat, lng], {
+            radius: Math.min(accuracy, 1500),
+            color: '#18181b',
+            weight: 1.2,
+            dashArray: '4 4',
+            fillColor: '#18181b',
+            fillOpacity: 0.08,
+          }).addTo(adminLocationLayerRef.current);
+        }
+        const myPin = L.divIcon({
+          className: 'custom-admin-loc-pin',
+          html: `<div style="width:14px;height:14px;border-radius:50%;background:#18181b;border:2.5px solid #ffffff;box-shadow:0 0 0 2px rgba(24,24,27,0.35);"></div>`,
+          iconSize: [14, 14],
+          iconAnchor: [7, 7],
+        });
+        L.marker([lat, lng], { icon: myPin })
+          .bindPopup(
+            `<div style="font-size:11.5px;"><strong>Mi ubicación actual</strong><br/>${lat.toFixed(6)}, ${lng.toFixed(6)}<br/>Margen: ±${Math.round(accuracy)} m</div>`
+          )
+          .addTo(adminLocationLayerRef.current);
+      }
+
+      mapInstanceRef.current.flyTo([lat, lng], zoom, {
         animate: true,
         duration: 0.8,
       });
-      notify.info('Ubicación centrada', `Margen estimado: ±${Math.round(res.coords.accuracy)} m.`, { category: 'GEOLOCALIZACIÓN' });
+
+      if (isApproxNetwork) {
+        notify.info(
+          'Ubicación aproximada por red',
+          `Margen estimado: ±${Math.round(accuracy)} m. En computadora sin GPS satelital la ubicación depende del Wi-Fi/proveedor; en celular con GPS activo la precisión es satelital (±5–15 m).`,
+          { category: 'GEOLOCALIZACIÓN' }
+        );
+      } else {
+        notify.success('Ubicación GNSS centrada', `Precisión satelital registrada: ±${Math.round(accuracy)} m.`, {
+          category: 'GEOLOCALIZACIÓN',
+        });
+      }
     } else {
       notify.warning(
         'Ubicación no disponible',

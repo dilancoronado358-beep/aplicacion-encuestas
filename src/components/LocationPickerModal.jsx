@@ -103,7 +103,61 @@ export function LocationPickerModal({ initialCoords, onConfirm, onClose }) {
     }
   };
 
+  const mountedRef = useRef(true);
+
+  const handleRecalibrate = async ({ silent = false } = {}) => {
+    setCalibrating(true);
+    const res = await calibrateGPSDetailed({
+      targetAccuracyMeters: 10,
+      maxWaitMs: 9000,
+      existingCoords: hasFix ? coords : null,
+      ignoreExisting: !silent,
+    });
+    if (!mountedRef.current) return;
+    setCalibrating(false);
+
+    if (res.coords && isValidCoord(res.coords.lat, res.coords.lng) && !res.reusedExisting) {
+      setCoords(res.coords);
+      setHasFix(true);
+      syncPin(res.coords.lat, res.coords.lng, res.coords.accuracy, res.coords.source);
+      mapInstanceRef.current?.flyTo(
+        [res.coords.lat, res.coords.lng],
+        res.coords.accuracy <= 40 ? 19 : res.coords.accuracy <= 120 ? 17 : 15,
+        { animate: true, duration: 0.7 }
+      );
+
+      if (!silent) {
+        if (res.fallbackUsed || res.coords.source === 'network') {
+          notify.info(
+            'Ubicación aproximada por red',
+            `Precisión estimada: ±${Math.round(res.coords.accuracy)} m. Toque directamente el mapa o arrastre el marcador al punto exacto.`,
+            { category: 'GEOLOCALIZACIÓN' }
+          );
+        } else {
+          notify.success(
+            'Señal GNSS calibrada',
+            `Coordenadas actualizadas con margen de ±${Math.round(res.coords.accuracy)} m.`,
+            { category: 'GEOLOCALIZACIÓN' }
+          );
+        }
+      }
+    } else if (!silent && res.errorCode === 1) {
+      notify.warning(
+        'Permiso de ubicación restringido',
+        'Habilite el permiso de ubicación en el navegador o toque directamente el mapa para fijar el punto exacto.',
+        { category: 'GEOLOCALIZACIÓN' }
+      );
+    } else if (!silent) {
+      notify.warning(
+        'Señal satelital no disponible en este equipo',
+        'El dispositivo no devolvió una lectura activa. Toque directamente el mapa o arrastre el marcador al punto exacto.',
+        { category: 'GEOLOCALIZACIÓN' }
+      );
+    }
+  };
+
   useEffect(() => {
+    mountedRef.current = true;
     if (!mapRef.current || mapInstanceRef.current) return;
     const map = L.map(mapRef.current, { zoomControl: true, maxZoom: 22 }).setView(
       [coords.lat, coords.lng],
@@ -125,7 +179,13 @@ export function LocationPickerModal({ initialCoords, onConfirm, onClose }) {
 
     setTimeout(() => map.invalidateSize(), 150);
 
+    // Si el selector se abre sin ubicación o con señal aproximada de red (>40m), calibrar GNSS automáticamente
+    if (!hasInitial || (initialCoords.source !== 'manual_pin' && Number(initialCoords.accuracy || 999) > 40)) {
+      handleRecalibrate({ silent: true });
+    }
+
     return () => {
+      mountedRef.current = false;
       map.remove();
       mapInstanceRef.current = null;
       markerRef.current = null;
@@ -138,54 +198,6 @@ export function LocationPickerModal({ initialCoords, onConfirm, onClose }) {
       applyTiles(mapInstanceRef.current, mapStyle);
     }
   }, [mapStyle]);
-
-  const handleRecalibrate = async () => {
-    setCalibrating(true);
-    const res = await calibrateGPSDetailed({
-      targetAccuracyMeters: 15,
-      maxWaitMs: 5500,
-      existingCoords: hasFix ? coords : null,
-      ignoreExisting: true,
-    });
-    setCalibrating(false);
-
-    if (res.coords && isValidCoord(res.coords.lat, res.coords.lng) && !res.reusedExisting) {
-      setCoords(res.coords);
-      setHasFix(true);
-      syncPin(res.coords.lat, res.coords.lng, res.coords.accuracy, res.coords.source);
-      mapInstanceRef.current?.flyTo(
-        [res.coords.lat, res.coords.lng],
-        res.coords.accuracy <= 60 ? 19 : 16,
-        { animate: true, duration: 0.7 }
-      );
-
-      if (res.fallbackUsed) {
-        notify.info(
-          'Ubicación calibrada por red',
-          `Precisión aproximada: ±${Math.round(res.coords.accuracy)} m. Puede tocar el mapa para afinar el punto exacto.`,
-          { category: 'GEOLOCALIZACIÓN' }
-        );
-      } else {
-        notify.success(
-          'Señal GNSS calibrada',
-          `Coordenadas actualizadas con margen de ±${Math.round(res.coords.accuracy)} m.`,
-          { category: 'GEOLOCALIZACIÓN' }
-        );
-      }
-    } else if (res.errorCode === 1) {
-      notify.warning(
-        'Permiso de ubicación restringido',
-        'Habilite el permiso de ubicación en el navegador o toque directamente el mapa para fijar el punto exacto.',
-        { category: 'GEOLOCALIZACIÓN' }
-      );
-    } else {
-      notify.warning(
-        'Señal satelital no disponible en este equipo',
-        'El dispositivo no devolvió una lectura activa. Toque directamente el mapa o arrastre el marcador al punto exacto.',
-        { category: 'GEOLOCALIZACIÓN' }
-      );
-    }
-  };
 
   const quality = getAccuracyQuality(coords.accuracy, coords.source);
 
@@ -316,7 +328,7 @@ export function LocationPickerModal({ initialCoords, onConfirm, onClose }) {
             <button
               type="button"
               disabled={calibrating}
-              onClick={handleRecalibrate}
+              onClick={() => handleRecalibrate()}
               className="btn-secondary-hover"
               style={{
                 display: 'inline-flex',

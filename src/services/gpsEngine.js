@@ -1,9 +1,11 @@
 /**
- * Motor GNSS de Alta Precisión ENSING (Con Calibración Adaptativa de 2 Fases)
- * - Fase 1: Satélite GNSS real (enableHighAccuracy: true, maximumAge: 0)
- * - Fase 2: Respaldo automático a geolocalización estándar de red/Wi-Fi si el equipo
- *           está en interiores o no posee chip satelital físico (evita fallos silenciosos en PC/Windows)
- * - Filtro anti-saltos / anti-teletransportación para no degradar lecturas satelitales buenas
+ * Motor GNSS de Alta Precisión ENSING (Calibración Multi-Muestra con Fusión Ponderada)
+ * - Fase 1: Satélite GNSS real (enableHighAccuracy: true, maximumAge: 0), descartando lecturas viejas
+ *           en caché del sistema operativo y aplicando promedio ponderado inverso a la varianza (1/σ²)
+ *           sobre múltiples lecturas satelitales frescas para reducir la deriva a ±3–12 m.
+ * - Fase 2: Respaldo de red/Wi-Fi claramente etiquetado como source='network' solo si no existe una
+ *           lectura satelital reciente mejor (evita sobrescribir un buen fix GPS con ubicación de antena/IP).
+ * - Filtro de movimiento inteligente: sigue pasos cortos (2–5 m) con precisión real y bloquea saltos de red.
  */
 
 const EARTH_RADIUS_M = 6371000;
@@ -48,7 +50,17 @@ export function getAccuracyQuality(accuracy, source = 'gnss') {
       short: 'Sin señal',
     };
   }
-  if (acc <= 18) {
+  if (source === 'network' && acc > 50) {
+    return {
+      level: 'poor',
+      label: `Ubicación aproximada por red/Wi-Fi (±${Math.round(acc)} m)`,
+      color: '#991b1b',
+      bg: '#fef2f2',
+      border: '#fecaca',
+      short: `±${Math.round(acc)}m · Red`,
+    };
+  }
+  if (acc <= 15) {
     return {
       level: 'excellent',
       label: `Alta precisión GNSS (±${Math.round(acc)} m)`,
@@ -58,7 +70,7 @@ export function getAccuracyQuality(accuracy, source = 'gnss') {
       short: `±${Math.round(acc)}m · Alta`,
     };
   }
-  if (acc <= 45) {
+  if (acc <= 40) {
     return {
       level: 'good',
       label: `Precisión de campo (±${Math.round(acc)} m)`,
@@ -68,7 +80,7 @@ export function getAccuracyQuality(accuracy, source = 'gnss') {
       short: `±${Math.round(acc)}m · Buena`,
     };
   }
-  if (acc <= 120) {
+  if (acc <= 100) {
     return {
       level: 'fair',
       label: `Precisión media (±${Math.round(acc)} m)`,
@@ -88,33 +100,92 @@ export function getAccuracyQuality(accuracy, source = 'gnss') {
   };
 }
 
+/**
+ * Decide si una nueva lectura GPS debe reemplazar la posición actual:
+ * - Protege un pin manual activo durante la captura actual.
+ * - Protege lecturas satelitales precisas contra saltos repentinos de red/Wi-Fi (>80 m).
+ * - Permite seguimiento fluido de caminata real (incluso pasos cortos de 2–4 m entre medidores).
+ */
 export function shouldAcceptPosition(prev, next) {
   if (!next || !isValidCoord(next.lat, next.lng)) return false;
   if (!prev || !isValidCoord(prev.lat, prev.lng)) return true;
 
-  const ageSec = (next.timestamp - (prev.timestamp || 0)) / 1000;
-  if (prev.source === 'manual_pin' && ageSec < 180 && next.source !== 'manual_pin') {
-    return false;
-  }
   if (next.source === 'manual_pin') return true;
+  if (prev.source === 'manual_pin') return false;
 
+  const prevTs = Number(prev.timestamp || 0);
+  const nextTs = Number(next.timestamp || Date.now());
+  if (nextTs < prevTs - 5000) return false;
+
+  const ageSec = Math.max(0, (nextTs - prevTs) / 1000);
   const prevAcc = Number(prev.accuracy || 9999);
   const nextAcc = Number(next.accuracy || 9999);
   const distM = haversineMeters(prev.lat, prev.lng, next.lat, next.lng);
 
+  // Nunca reemplazar una fijación satelital buena por una aproximación gruesa de red/antena reciente
+  if (prev.source === 'gnss' && prevAcc <= 35 && (next.source === 'network' || nextAcc > 85) && ageSec < 120) {
+    return false;
+  }
+
+  // Bloquear teletransportaciones absurdas con mala precisión
+  if (ageSec < 5 && distM > 500 && nextAcc > 35) return false;
+
+  // Siempre aceptar mejoras claras de precisión
   if (nextAcc <= prevAcc * 0.85) return true;
-  if (ageSec < 90 && nextAcc > 45 && nextAcc > prevAcc * 2) return false;
-  if (ageSec < 15 && distM > 400 && nextAcc > 50) return false;
-  if (ageSec >= 45 && nextAcc <= 150) return true;
-  if (nextAcc <= 65 && distM >= Math.max(4, nextAcc * 0.35)) return true;
+
+  // Aceptar movimiento real con señal satelital alta/buena aunque la precisión fluctúe levemente (ej. 5m -> 12m)
+  if (nextAcc <= 25 && (distM >= 2 || ageSec >= 4 || nextAcc <= prevAcc)) return true;
+  if (nextAcc <= 50 && (distM >= 4 || ageSec >= 8 || nextAcc <= prevAcc)) return true;
+
+  // Si pasó suficiente tiempo sin actualización, aceptar lecturas razonables para no congelar el punto
+  if (ageSec >= 20 && nextAcc <= 150) return true;
 
   return nextAcc <= prevAcc;
 }
 
 /**
- * Lectura única de respaldo (red / Wi-Fi / caché reciente del navegador)
+ * Fusiona muestras satelitales frescas con ponderación inversa a la varianza (1 / accuracy²)
+ * para estabilizar la deriva multipath del GPS móvil.
  */
-function requestFallbackPosition(timeoutMs = 5500) {
+function fuseFreshSamples(samples, fallbackBest) {
+  if (!samples || samples.length === 0) return fallbackBest;
+  const sorted = [...samples].sort((a, b) => a.accuracy - b.accuracy);
+  const sharpest = sorted[0];
+
+  const cluster = sorted.filter(
+    (s) =>
+      s.accuracy <= Math.max(20, sharpest.accuracy * 1.55) &&
+      haversineMeters(sharpest.lat, sharpest.lng, s.lat, s.lng) <= 30
+  );
+
+  if (cluster.length < 2) return sharpest;
+
+  let wSum = 0;
+  let latSum = 0;
+  let lngSum = 0;
+  cluster.forEach((s) => {
+    const acc = Math.max(1, Number(s.accuracy || 10));
+    const w = 1 / (acc * acc);
+    wSum += w;
+    latSum += s.lat * w;
+    lngSum += s.lng * w;
+  });
+
+  if (wSum <= 0) return sharpest;
+
+  return {
+    lat: latSum / wSum,
+    lng: lngSum / wSum,
+    accuracy: sharpest.accuracy,
+    source: 'gnss',
+    timestamp: Date.now(),
+  };
+}
+
+/**
+ * Lectura única de respaldo (red / Wi-Fi) etiquetada explícitamente como source: 'network'
+ */
+function requestFallbackPosition(timeoutMs = 4500) {
   return new Promise((resolve) => {
     if (!navigator.geolocation) {
       resolve({ coords: null, errorCode: -1 });
@@ -135,13 +206,14 @@ function requestFallbackPosition(timeoutMs = 5500) {
             done({ coords: null, errorCode: 2 });
             return;
           }
+          const acc = Number(pos.coords.accuracy || 150);
           done({
             coords: {
               lat: pos.coords.latitude,
               lng: pos.coords.longitude,
-              accuracy: pos.coords.accuracy || 150,
-              source: 'gnss',
-              timestamp: Date.now(),
+              accuracy: acc,
+              source: acc <= 35 ? 'gnss' : 'network',
+              timestamp: pos.timestamp && pos.timestamp > 0 ? pos.timestamp : Date.now(),
             },
             errorCode: 0,
           });
@@ -152,7 +224,7 @@ function requestFallbackPosition(timeoutMs = 5500) {
         },
         {
           enableHighAccuracy: false,
-          maximumAge: 20000,
+          maximumAge: 10000,
           timeout: timeoutMs,
         }
       );
@@ -164,16 +236,15 @@ function requestFallbackPosition(timeoutMs = 5500) {
 }
 
 /**
- * Calibración adaptativa de 2 fases:
- * 1. Intenta fijación satelital de alta precisión (enableHighAccuracy: true, maximumAge: 0)
- * 2. Si falla por POSITION_UNAVAILABLE/TIMEOUT o sin lecturas en 3.5s, recurre automáticamente
- *    a geolocalización estándar de red/Wi-Fi para evitar errores en equipos de escritorio o interiores.
- *
- * Devuelve { coords, errorCode, fallbackUsed } (y además mantiene compatibilidad con acquireHighAccuracyGPS).
+ * Calibración adaptativa GNSS de alta precisión en 2 fases:
+ * 1. Muestrea lecturas GNSS frescas (enableHighAccuracy: true, maximumAge: 0) hasta alcanzar
+ *    targetAccuracyMeters o agotar maxWaitMs, fusionando muestras nítidas para máxima exactitud.
+ * 2. Si no hubo fijación satelital (ej. PC Windows sin chip GPS), recurre a red/Wi-Fi SOLO si
+ *    no existe ya una fijación satelital reciente mejor.
  */
 export async function calibrateGPSDetailed({
-  targetAccuracyMeters = 18,
-  maxWaitMs = 5500,
+  targetAccuracyMeters = 12,
+  maxWaitMs = 9000,
   existingCoords = null,
   ignoreExisting = false,
 } = {}) {
@@ -184,8 +255,9 @@ export async function calibrateGPSDetailed({
     existingCoords &&
     isValidCoord(existingCoords.lat, existingCoords.lng) &&
     (existingCoords.source === 'manual_pin' ||
-      (Number(existingCoords.accuracy || 9999) <= targetAccuracyMeters &&
-        now - (existingCoords.timestamp || 0) < 20000))
+      (existingCoords.source !== 'network' &&
+        Number(existingCoords.accuracy || 9999) <= targetAccuracyMeters &&
+        now - (existingCoords.timestamp || 0) < 12000))
   ) {
     return {
       coords: {
@@ -204,9 +276,11 @@ export async function calibrateGPSDetailed({
     return { coords: existingCoords || null, errorCode: -1, fallbackUsed: false };
   }
 
-  // Fase 1: Alta precisión satelital (GNSS)
+  // Fase 1: Muestreo satelital GNSS de alta precisión
   const stage1 = await new Promise((resolve) => {
-    let best = null;
+    const startedAt = Date.now();
+    const freshSamples = [];
+    let bestAny = null;
     let lastErrorCode = 0;
     let finished = false;
     let watchId = null;
@@ -217,7 +291,8 @@ export async function calibrateGPSDetailed({
       if (watchId !== null) {
         try { navigator.geolocation.clearWatch(watchId); } catch {}
       }
-      resolve({ coords: best, errorCode: lastErrorCode });
+      const chosen = freshSamples.length > 0 ? fuseFreshSamples(freshSamples, bestAny) : bestAny;
+      resolve({ coords: chosen, errorCode: lastErrorCode });
     };
 
     const timer = setTimeout(finish, maxWaitMs);
@@ -225,27 +300,59 @@ export async function calibrateGPSDetailed({
     try {
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
+          const nowMs = Date.now();
+          const fixTs = pos.timestamp && pos.timestamp > 0 ? pos.timestamp : nowMs;
+          const readingAgeMs = Math.max(0, nowMs - fixTs);
+          const acc = Number(pos.coords.accuracy || 100);
           const candidate = {
             lat: pos.coords.latitude,
             lng: pos.coords.longitude,
-            accuracy: pos.coords.accuracy || 100,
-            source: 'gnss',
-            timestamp: Date.now(),
+            accuracy: acc,
+            source: acc <= 85 ? 'gnss' : 'network',
+            timestamp: fixTs,
           };
           if (!isValidCoord(candidate.lat, candidate.lng)) return;
 
-          if (!best || candidate.accuracy < best.accuracy) {
-            best = candidate;
+          if (!bestAny || candidate.accuracy < bestAny.accuracy) {
+            bestAny = candidate;
           }
-          if (best.accuracy <= targetAccuracyMeters) {
-            clearTimeout(timer);
-            finish();
+
+          // Solo considerar frescas las lecturas obtenidas en los últimos 12 segundos
+          if (readingAgeMs <= 12000) {
+            freshSamples.push(candidate);
+            const elapsed = nowMs - startedAt;
+
+            // Fijación satelital ultranítida (<= 8m): aceptar de inmediato
+            if (candidate.accuracy <= 8 && readingAgeMs <= 8000) {
+              clearTimeout(timer);
+              finish();
+              return;
+            }
+
+            // Al menos 2 muestras frescas o >1.4s con precisión dentro de objetivo
+            const sharpestFresh = freshSamples.reduce(
+              (min, s) => (s.accuracy < min.accuracy ? s : min),
+              freshSamples[0]
+            );
+            if (
+              sharpestFresh.accuracy <= targetAccuracyMeters &&
+              (freshSamples.length >= 2 || elapsed >= 1400)
+            ) {
+              clearTimeout(timer);
+              finish();
+            }
           }
         },
         (err) => {
           lastErrorCode = err?.code || 2;
-          // Si fue denegado (1) o no disponible inmediatamente (2) y no hay fix, cerrar fase 1 rápido para pasar a fase 2
-          if (!best && (lastErrorCode === 1 || lastErrorCode === 2)) {
+          // Solo abortar de inmediato si el usuario denegó explícitamente el permiso (código 1)
+          if (lastErrorCode === 1) {
+            clearTimeout(timer);
+            finish();
+            return;
+          }
+          // Si ya pasó tiempo suficiente de calentamiento del chip GPS (>2.5s) sin lecturas y devolvió error 2, pasar a fase 2
+          if (!bestAny && lastErrorCode === 2 && Date.now() - startedAt > 2500) {
             clearTimeout(timer);
             finish();
           }
@@ -263,21 +370,73 @@ export async function calibrateGPSDetailed({
   });
 
   if (stage1.coords) {
-    return { coords: stage1.coords, errorCode: 0, fallbackUsed: false };
+    // Si la lectura de fase 1 fue demasiado gruesa (ej. PC Wi-Fi > 120m) pero tenemos un GNSS reciente mucho mejor, preservar el GNSS
+    if (
+      !ignoreExisting &&
+      existingCoords &&
+      isValidCoord(existingCoords.lat, existingCoords.lng) &&
+      existingCoords.source === 'gnss' &&
+      now - (existingCoords.timestamp || 0) < 90000 &&
+      Number(existingCoords.accuracy || 9999) <= 35 &&
+      stage1.coords.accuracy > Number(existingCoords.accuracy) * 2
+    ) {
+      return {
+        coords: { ...existingCoords },
+        errorCode: 0,
+        fallbackUsed: false,
+        reusedExisting: true,
+      };
+    }
+
+    return {
+      coords: stage1.coords,
+      errorCode: 0,
+      fallbackUsed: stage1.coords.source === 'network',
+    };
   }
 
-  // Si el permiso fue explícitamente denegado por el usuario, no insistir
   if (stage1.errorCode === 1) {
     return { coords: existingCoords || null, errorCode: 1, fallbackUsed: false };
   }
 
-  // Fase 2: Respaldo automático de red/Wi-Fi (para PC Windows, laptops o interiores sin señal satelital directa)
-  const stage2 = await requestFallbackPosition(5000);
+  // Si ya hay un fix GNSS bueno y reciente (< 90s), preferirlo antes de caer a ubicación imprecisa de red
+  if (
+    !ignoreExisting &&
+    existingCoords &&
+    isValidCoord(existingCoords.lat, existingCoords.lng) &&
+    existingCoords.source === 'gnss' &&
+    now - (existingCoords.timestamp || 0) < 90000 &&
+    Number(existingCoords.accuracy || 9999) <= 40
+  ) {
+    return {
+      coords: { ...existingCoords },
+      errorCode: 0,
+      fallbackUsed: false,
+      reusedExisting: true,
+    };
+  }
+
+  // Fase 2: Respaldo de red/Wi-Fi (equipos de escritorio o interiores sin visibilidad satelital)
+  const stage2 = await requestFallbackPosition(4500);
   if (stage2.coords) {
+    if (
+      existingCoords &&
+      isValidCoord(existingCoords.lat, existingCoords.lng) &&
+      existingCoords.source === 'gnss' &&
+      now - (existingCoords.timestamp || 0) < 90000 &&
+      Number(existingCoords.accuracy || 9999) <= 35 &&
+      stage2.coords.accuracy > Number(existingCoords.accuracy) * 1.5
+    ) {
+      return {
+        coords: { ...existingCoords },
+        errorCode: 0,
+        fallbackUsed: false,
+        reusedExisting: true,
+      };
+    }
     return { coords: stage2.coords, errorCode: 0, fallbackUsed: true };
   }
 
-  // Si ya teníamos una coordenada válida previa en memoria, devolverla en lugar de fallar
   if (existingCoords && isValidCoord(existingCoords.lat, existingCoords.lng)) {
     return {
       coords: {

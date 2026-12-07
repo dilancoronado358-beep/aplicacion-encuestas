@@ -334,10 +334,10 @@ export default function App() {
     return match?.zona || null;
   };
 
-  const applyAcceptedCoords = (candidate, { forceHeartbeat = false } = {}) => {
+  const applyAcceptedCoords = (candidate, { forceHeartbeat = false, forceAccept = false } = {}) => {
     if (!candidate || !isValidCoord(candidate.lat, candidate.lng)) return false;
     const prev = userCoordsRef.current;
-    if (!forceHeartbeat && !shouldAcceptPosition(prev, candidate)) {
+    if (!forceAccept && !shouldAcceptPosition(prev, candidate)) {
       return false;
     }
 
@@ -355,7 +355,10 @@ export default function App() {
       setFormData((p) => (!p.zona ? { ...p, zona: detectedZone } : p));
     }
 
-    if (config?.email) {
+    // No sobrescribir la ubicación satelital del operador en Supabase con lecturas gruesas de red desde PC en panel admin
+    const isDesktopAdminView = config?.rol === 'admin' && !adminInFieldMode;
+    const isCoarseNetwork = candidate.source === 'network' && Number(candidate.accuracy || 999) > 120;
+    if (config?.email && !(isDesktopAdminView && isCoarseNetwork)) {
       hasSentInitialFixRef.current = true;
       sendEncuestadorHeartbeat(
         config.email,
@@ -363,7 +366,7 @@ export default function App() {
         candidate.lat,
         candidate.lng,
         candidate.accuracy,
-        { force: forceHeartbeat || improvedSignificantly }
+        { force: (forceHeartbeat || improvedSignificantly) && !isCoarseNetwork }
       );
     }
     return true;
@@ -380,10 +383,15 @@ export default function App() {
 
     setGeoError(null);
     setCalibratingGPS(true);
+    // Si el usuario pide recalibrar manualmente el GPS, liberar cualquier pin manual previo
+    const currentPrev = userCoordsRef.current;
+    const prevWithoutManualLock =
+      showFeedback && currentPrev?.source === 'manual_pin' ? null : currentPrev;
+
     const res = await calibrateGPSDetailed({
-      targetAccuracyMeters: 18,
-      maxWaitMs: 5500,
-      existingCoords: userCoordsRef.current,
+      targetAccuracyMeters: 12,
+      maxWaitMs: 9000,
+      existingCoords: prevWithoutManualLock,
       ignoreExisting: showFeedback,
     });
     setCalibratingGPS(false);
@@ -392,25 +400,34 @@ export default function App() {
       setGeoPermission('granted');
       setLiveTrackingActive(true);
       setShowLocationPrompt(false);
-      applyAcceptedCoords(res.coords, { forceHeartbeat: true });
+      // Si el usuario calibró explícitamente, aceptar la nueva lectura GPS (excepto si una red >150m intenta dañar un GNSS reciente <=35m)
+      const shouldForce =
+        showFeedback &&
+        !(
+          prevWithoutManualLock?.source === 'gnss' &&
+          Number(prevWithoutManualLock.accuracy || 999) <= 35 &&
+          res.coords.source === 'network' &&
+          Number(res.coords.accuracy || 999) > 150
+        );
+      applyAcceptedCoords(res.coords, { forceHeartbeat: !res.fallbackUsed, forceAccept: shouldForce });
 
       if (showFeedback) {
         if (res.reusedExisting) {
           notify.info(
             'Ubicación actual mantenida',
-            'No llegó una lectura más precisa. Puede utilizar "Ajustar en Mapa" para fijar el punto exacto.',
+            'No llegó una lectura satelital más precisa. Puede utilizar "Ajustar en Mapa" para fijar el punto exacto.',
             { category: 'GEOLOCALIZACIÓN' }
           );
-        } else if (res.fallbackUsed) {
+        } else if (res.fallbackUsed || res.coords.source === 'network') {
           notify.info(
-            'Ubicación calibrada por red',
-            `Precisión aproximada: ±${Math.round(res.coords.accuracy)} m. Para mayor exactitud use "Ajustar en Mapa".`,
+            'Ubicación aproximada por red',
+            `Precisión estimada: ±${Math.round(res.coords.accuracy)} m (Wi-Fi/red). Use "Ajustar en Mapa" para fijar el punto exacto.`,
             { category: 'GEOLOCALIZACIÓN' }
           );
         } else {
           notify.success(
-            'GPS calibrado correctamente',
-            `Precisión satelital registrada: ±${Math.round(res.coords.accuracy)} m.`,
+            'GPS satelital calibrado',
+            `Precisión registrada: ±${Math.round(res.coords.accuracy)} m.`,
             { category: 'GEOLOCALIZACIÓN' }
           );
         }
@@ -448,7 +465,7 @@ export default function App() {
         accuracy: manualCoords.accuracy || 1,
         timestamp: Date.now(),
       },
-      { forceHeartbeat: true }
+      { forceHeartbeat: true, forceAccept: true }
     );
     notify.success(
       'Ubicación exacta confirmada',
@@ -494,12 +511,17 @@ export default function App() {
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        const nowMs = Date.now();
+        const fixTs = pos.timestamp && pos.timestamp > 0 ? pos.timestamp : nowMs;
+        // Ignorar lecturas antiguas que algunos navegadores emiten desde caché al iniciar watchPosition
+        if (nowMs - fixTs > 25000 && userCoordsRef.current) return;
+        const acc = Number(pos.coords.accuracy || 100);
         const candidate = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy || 100,
-          source: 'gnss',
-          timestamp: Date.now(),
+          accuracy: acc,
+          source: acc <= 85 ? 'gnss' : 'network',
+          timestamp: fixTs,
         };
         applyAcceptedCoords(candidate);
       },
@@ -509,7 +531,9 @@ export default function App() {
 
     const intervalId = setInterval(() => {
       const cur = userCoordsRef.current;
-      if (cur && isValidCoord(cur.lat, cur.lng) && config?.email) {
+      const isDesktopAdminView = config?.rol === 'admin' && !adminInFieldMode;
+      const isCoarseNetwork = cur?.source === 'network' && Number(cur?.accuracy || 999) > 120;
+      if (cur && isValidCoord(cur.lat, cur.lng) && config?.email && !(isDesktopAdminView && isCoarseNetwork)) {
         sendEncuestadorHeartbeat(config.email, config.name, cur.lat, cur.lng, cur.accuracy);
       }
     }, 12000);
@@ -518,7 +542,7 @@ export default function App() {
       navigator.geolocation.clearWatch(watchId);
       clearInterval(intervalId);
     };
-  }, [liveTrackingActive, config?.loggedIn, config?.email, config?.name]);
+  }, [liveTrackingActive, config?.loggedIn, config?.email, config?.name, config?.rol, adminInFieldMode]);
 
   useEffect(() => {
     const on = () => {
@@ -558,13 +582,24 @@ export default function App() {
   };
 
   const getAccurateGPS = async () => {
+    const cur = userCoordsRef.current || userCoords;
+    // Si el operador verificó explícitamente el punto en el mapa para esta captura, respetarlo al 100%
+    if (cur?.source === 'manual_pin' && isValidCoord(cur.lat, cur.lng)) {
+      return {
+        lat: Number(cur.lat).toFixed(6),
+        lng: Number(cur.lng).toFixed(6),
+        accuracy: Math.round(Number(cur.accuracy || 1)),
+        source: 'manual_pin',
+      };
+    }
+
     const best = await acquireHighAccuracyGPS({
-      targetAccuracyMeters: 18,
-      maxWaitMs: 5500,
-      existingCoords: userCoordsRef.current || userCoords,
+      targetAccuracyMeters: 12,
+      maxWaitMs: 7500,
+      existingCoords: cur,
     });
     if (best && isValidCoord(best.lat, best.lng)) {
-      applyAcceptedCoords(best, { forceHeartbeat: true });
+      applyAcceptedCoords(best, { forceHeartbeat: best.source === 'gnss' });
       return {
         lat: Number(best.lat).toFixed(6),
         lng: Number(best.lng).toFixed(6),
@@ -746,7 +781,13 @@ export default function App() {
     if (navigator.onLine) {
       refreshFormSchema({ silent: true });
     }
-    const detectedZone = userCoords ? autoDetectZone(userCoords.lat, userCoords.lng) || '' : '';
+    // Liberar cualquier pin manual de una encuesta anterior para que la nueva captura tome la ubicación GPS real actual
+    if (userCoordsRef.current?.source === 'manual_pin') {
+      userCoordsRef.current = null;
+      setUserCoords(null);
+      requestLocationPermission();
+    }
+    const detectedZone = userCoordsRef.current ? autoDetectZone(userCoordsRef.current.lat, userCoordsRef.current.lng) || '' : '';
     setFormData({
       ...createBlankCapture(),
       zona: detectedZone,
@@ -1786,24 +1827,80 @@ export default function App() {
                 />
               </div>
 
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '9px 12px',
-                  background: '#ffffff',
-                  border: '1px solid #e4e4e7',
-                  borderRadius: 2,
-                }}
-              >
-                <Navigation size={12} color="#09090b" />
-                <span style={{ fontSize: '0.71rem', color: '#3f3f46', fontWeight: 500 }}>
-                  {userCoords
-                    ? `Georreferencia lista: ${Number(userCoords.lat).toFixed(5)}, ${Number(userCoords.lng).toFixed(5)}`
-                    : 'Se adjuntará la ubicación GPS disponible al enviar'}
-                </span>
-              </div>
+              {(() => {
+                const gpsQuality = getAccuracyQuality(userCoords?.accuracy, userCoords?.source);
+                return (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 7,
+                      padding: '9px 12px',
+                      background: '#ffffff',
+                      border: '1px solid #e4e4e7',
+                      borderRadius: 4,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                        <span style={{ width: 7, height: 7, borderRadius: '50%', background: userCoords ? gpsQuality.color : '#a1a1aa', flexShrink: 0 }} />
+                        <span style={{ fontSize: '0.71rem', color: '#18181b', fontWeight: 600, fontFamily: userCoords ? 'monospace' : 'inherit' }}>
+                          {userCoords
+                            ? `${Number(userCoords.lat).toFixed(5)}, ${Number(userCoords.lng).toFixed(5)}`
+                            : 'Obteniendo señal GPS…'}
+                        </span>
+                        {userCoords && (
+                          <span style={{ fontSize: '0.62rem', color: '#52525b', fontWeight: 600 }}>
+                            ({gpsQuality.short})
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', gap: 5 }}>
+                        <button
+                          type="button"
+                          disabled={calibratingGPS}
+                          onClick={() => requestLocationPermission({ showFeedback: true })}
+                          className="btn-secondary-hover"
+                          style={{
+                            background: '#ffffff',
+                            border: '1px solid #d4d4d8',
+                            borderRadius: 3,
+                            padding: '3px 7px',
+                            fontSize: '0.64rem',
+                            fontWeight: 600,
+                            color: '#18181b',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {calibratingGPS ? 'Calibrando…' : 'Calibrar'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowLocationPicker(true)}
+                          className="btn-secondary-hover"
+                          style={{
+                            background: '#ffffff',
+                            border: '1px solid #d4d4d8',
+                            borderRadius: 3,
+                            padding: '3px 7px',
+                            fontSize: '0.64rem',
+                            fontWeight: 600,
+                            color: '#18181b',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Ajustar Mapa
+                        </button>
+                      </div>
+                    </div>
+                    {userCoords && gpsQuality.level === 'poor' && (
+                      <div style={{ fontSize: '0.66rem', color: '#52525b', borderLeft: '2px solid #18181b', paddingLeft: 7 }}>
+                        Lectura aproximada por red (±{Math.round(userCoords.accuracy)} m). Pulse <strong>Ajustar Mapa</strong> para fijar el punto exacto.
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <button
