@@ -27,7 +27,13 @@ import {
   fetchFormConfigCloud,
 } from '../services/supabase';
 import { getStoredCustomGeoJSON } from '../services/geoUtils';
-import { getAccuracyQuality, calibrateGPSDetailed } from '../services/gpsEngine';
+import {
+  getAccuracyQuality,
+  calibrateGPSDetailed,
+  haversineMeters,
+  isPlausibleForDeviceTimezone,
+  MAX_ACCEPTABLE_ACCURACY_M,
+} from '../services/gpsEngine';
 import { isPhotoValue } from '../services/photoUtils';
 import { exportSurveysToExcel } from '../services/excelExport';
 import { FormBuilder } from './FormBuilder';
@@ -534,13 +540,48 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     }
   };
 
+  // Filtrar operadores en vivo con coordenadas imposibles en otro continente (router Wi-Fi mal indexado / VPN)
+  const { visibleLiveEncuestadores, anomalousLiveEncuestadores } = useMemo(() => {
+    const validSurveyCoords = surveys.filter((s) => s.hasCoords && s.lat != null && s.lng != null);
+    let anchor = null;
+    if (validSurveyCoords.length > 0) {
+      const lats = validSurveyCoords.map((s) => Number(s.lat)).sort((a, b) => a - b);
+      const lngs = validSurveyCoords.map((s) => Number(s.lng)).sort((a, b) => a - b);
+      const mid = Math.floor(lats.length / 2);
+      anchor = { lat: lats[mid], lng: lngs[mid] };
+    }
+
+    const visible = [];
+    const anomalous = [];
+    liveEncuestadores.forEach((enc) => {
+      if (!enc.lat || !enc.lng) return;
+      if (enc.accuracy != null && Number(enc.accuracy) > MAX_ACCEPTABLE_ACCURACY_M) {
+        anomalous.push(enc);
+        return;
+      }
+      if (anchor) {
+        const distMeters = haversineMeters(enc.lat, enc.lng, anchor.lat, anchor.lng);
+        if (distMeters > 1_500_000) {
+          anomalous.push(enc);
+          return;
+        }
+      } else if (!isPlausibleForDeviceTimezone(enc.lng)) {
+        anomalous.push(enc);
+        return;
+      }
+      visible.push(enc);
+    });
+
+    return { visibleLiveEncuestadores: visible, anomalousLiveEncuestadores: anomalous };
+  }, [liveEncuestadores, surveys]);
+
   const handleFitAllData = () => {
     if (!mapInstanceRef.current) return;
     const pts = [];
     surveys.forEach((s) => {
       if (s.hasCoords && s.lat != null && s.lng != null) pts.push([s.lat, s.lng]);
     });
-    liveEncuestadores.forEach((e) => {
+    visibleLiveEncuestadores.forEach((e) => {
       if (e.lat && e.lng) pts.push([e.lat, e.lng]);
     });
     if (pts.length > 0) {
@@ -694,13 +735,13 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     };
   }, []);
 
-  // Marcadores ejecutivos negro y blanco de operadores en vivo (incluye recién registrados y muestra precisión)
+  // Marcadores ejecutivos negro y blanco de operadores en vivo (excluye lecturas anómalas Wi-Fi/VPN en otro continente)
   useEffect(() => {
     if (!mapInstanceRef.current || !encuestadoresLayerRef.current) return;
     encuestadoresLayerRef.current.clearLayers();
     if (!showEncuestadores) return;
 
-    liveEncuestadores.forEach((enc) => {
+    visibleLiveEncuestadores.forEach((enc) => {
       if (!enc.lat || !enc.lng) return;
 
       const dotStatusColor = enc.isOnline ? '#22c55e' : '#f59e0b';
@@ -768,7 +809,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
 
       marker.addTo(encuestadoresLayerRef.current);
     });
-  }, [liveEncuestadores, showEncuestadores]);
+  }, [visibleLiveEncuestadores, showEncuestadores]);
 
   const handleCreateUser = async (e) => {
     e.preventDefault();
@@ -1545,11 +1586,11 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
               width: 6,
               height: 6,
               borderRadius: '50%',
-              background: liveEncuestadores.length > 0 ? '#16a34a' : '#a1a1aa',
+              background: visibleLiveEncuestadores.length > 0 ? '#16a34a' : '#a1a1aa',
               flexShrink: 0,
             }}
           />
-          <span>En campo: {liveEncuestadores.length}</span>
+          <span>En campo: {visibleLiveEncuestadores.length}</span>
         </div>
 
         <div style={{ marginBottom: 11 }}>
@@ -2055,6 +2096,11 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
               <button
                 type="button"
                 onClick={() => setShowEncuestadores(!showEncuestadores)}
+                title={
+                  anomalousLiveEncuestadores.length > 0
+                    ? `${anomalousLiveEncuestadores.length} señal(es) anómala(s) de Wi-Fi/VPN en otro continente filtrada(s)`
+                    : 'Mostrar u ocultar operadores en vivo'
+                }
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -2070,7 +2116,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
                 }}
               >
                 <span style={{ width: 6, height: 6, borderRadius: '50%', background: showEncuestadores ? '#09090b' : '#a1a1aa' }} />
-                <span>En Vivo ({liveEncuestadores.length})</span>
+                <span>En Vivo ({visibleLiveEncuestadores.length})</span>
               </button>
 
               {customGeoJSON ? (

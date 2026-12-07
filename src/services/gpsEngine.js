@@ -9,6 +9,7 @@
  */
 
 const EARTH_RADIUS_M = 6371000;
+export const MAX_ACCEPTABLE_ACCURACY_M = 500;
 
 export function haversineMeters(lat1, lng1, lat2, lng2) {
   const toRad = (deg) => (deg * Math.PI) / 180;
@@ -26,6 +27,25 @@ export function isValidCoord(lat, lng) {
   if (isNaN(la) || isNaN(ln)) return false;
   if (la === 0 && ln === 0) return false;
   return la >= -90 && la <= 90 && ln >= -180 && ln <= 180;
+}
+
+/**
+ * Valida que la longitud reportada sea coherente con la zona horaria real del dispositivo.
+ * Descarta automáticamente lecturas de routers Wi-Fi mal indexados en otro continente
+ * (ej. router en Ecuador resuelto por Google en Polonia) o VPNs extranjeras (>60° / ~6,000 km).
+ */
+export function isPlausibleForDeviceTimezone(lng) {
+  const ln = Number(lng);
+  if (isNaN(ln) || ln < -180 || ln > 180) return false;
+  try {
+    const offsetMin = new Date().getTimezoneOffset();
+    const nominalLng = -(offsetMin / 60) * 15;
+    let diff = Math.abs(ln - nominalLng) % 360;
+    if (diff > 180) diff = 360 - diff;
+    return diff <= 60;
+  } catch {
+    return true;
+  }
 }
 
 export function getAccuracyQuality(accuracy, source = 'gnss') {
@@ -108,9 +128,11 @@ export function getAccuracyQuality(accuracy, source = 'gnss') {
  */
 export function shouldAcceptPosition(prev, next) {
   if (!next || !isValidCoord(next.lat, next.lng)) return false;
+  if (next.source === 'manual_pin') return true;
+  if (!isPlausibleForDeviceTimezone(next.lng)) return false;
+  if (Number(next.accuracy || 0) > MAX_ACCEPTABLE_ACCURACY_M) return false;
   if (!prev || !isValidCoord(prev.lat, prev.lng)) return true;
 
-  if (next.source === 'manual_pin') return true;
   if (prev.source === 'manual_pin') return false;
 
   const prevTs = Number(prev.timestamp || 0);
@@ -207,6 +229,14 @@ function requestFallbackPosition(timeoutMs = 4500) {
             return;
           }
           const acc = Number(pos.coords.accuracy || 150);
+          if (!isPlausibleForDeviceTimezone(pos.coords.longitude)) {
+            done({ coords: null, errorCode: 2, anomalyDetected: true });
+            return;
+          }
+          if (acc > MAX_ACCEPTABLE_ACCURACY_M) {
+            done({ coords: null, errorCode: 2, tooCoarse: true });
+            return;
+          }
           done({
             coords: {
               lat: pos.coords.latitude,
@@ -216,6 +246,7 @@ function requestFallbackPosition(timeoutMs = 4500) {
               timestamp: pos.timestamp && pos.timestamp > 0 ? pos.timestamp : Date.now(),
             },
             errorCode: 0,
+            anomalyDetected: false,
           });
         },
         (err) => {
@@ -282,6 +313,7 @@ export async function calibrateGPSDetailed({
     const freshSamples = [];
     let bestAny = null;
     let lastErrorCode = 0;
+    let anomalyDetected = false;
     let finished = false;
     let watchId = null;
 
@@ -292,7 +324,7 @@ export async function calibrateGPSDetailed({
         try { navigator.geolocation.clearWatch(watchId); } catch {}
       }
       const chosen = freshSamples.length > 0 ? fuseFreshSamples(freshSamples, bestAny) : bestAny;
-      resolve({ coords: chosen, errorCode: lastErrorCode });
+      resolve({ coords: chosen, errorCode: lastErrorCode, anomalyDetected });
     };
 
     const timer = setTimeout(finish, maxWaitMs);
@@ -304,6 +336,15 @@ export async function calibrateGPSDetailed({
           const fixTs = pos.timestamp && pos.timestamp > 0 ? pos.timestamp : nowMs;
           const readingAgeMs = Math.max(0, nowMs - fixTs);
           const acc = Number(pos.coords.accuracy || 100);
+          if (!isValidCoord(pos.coords.latitude, pos.coords.longitude)) return;
+          // Descartar lecturas imposibles en otro continente (router Wi-Fi mal indexado o VPN)
+          if (!isPlausibleForDeviceTimezone(pos.coords.longitude)) {
+            anomalyDetected = true;
+            return;
+          }
+          // Descartar estimaciones gruesas por IP (>500m)
+          if (acc > MAX_ACCEPTABLE_ACCURACY_M) return;
+
           const candidate = {
             lat: pos.coords.latitude,
             lng: pos.coords.longitude,
@@ -311,7 +352,6 @@ export async function calibrateGPSDetailed({
             source: acc <= 85 ? 'gnss' : 'network',
             timestamp: fixTs,
           };
-          if (!isValidCoord(candidate.lat, candidate.lng)) return;
 
           if (!bestAny || candidate.accuracy < bestAny.accuracy) {
             bestAny = candidate;
@@ -452,7 +492,12 @@ export async function calibrateGPSDetailed({
     };
   }
 
-  return { coords: null, errorCode: stage2.errorCode || stage1.errorCode || 2, fallbackUsed: true };
+  return {
+    coords: null,
+    errorCode: stage2.errorCode || stage1.errorCode || 2,
+    fallbackUsed: true,
+    anomalyDetected: Boolean(stage1.anomalyDetected || stage2.anomalyDetected),
+  };
 }
 
 export async function acquireHighAccuracyGPS(options = {}) {

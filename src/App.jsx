@@ -50,6 +50,8 @@ import {
   calibrateGPSDetailed,
   getAccuracyQuality,
   isValidCoord,
+  isPlausibleForDeviceTimezone,
+  MAX_ACCEPTABLE_ACCURACY_M,
 } from './services/gpsEngine';
 import { findZoneByCoords } from './services/geoUtils';
 
@@ -442,6 +444,15 @@ export default function App() {
           { category: 'GEOLOCALIZACIÓN' }
         );
       }
+    } else if (res.anomalyDetected) {
+      setGeoError('Señal Wi-Fi/VPN inconsistente descartada (ubicación en otro continente). Desactive Wi-Fi/VPN o use "Ajustar en Mapa".');
+      if (showFeedback) {
+        notify.warning(
+          'Ubicación falsa por Wi-Fi/VPN descartada',
+          'El dispositivo reportó una ubicación en otro continente (router Wi-Fi mal indexado o VPN activa). Desactive Wi-Fi/VPN para usar GPS satelital o utilice "Ajustar en Mapa".',
+          { category: 'GEOLOCALIZACIÓN' }
+        );
+      }
     } else {
       setGeoError('El dispositivo no devolvió coordenadas GPS activas. Puede utilizar "Ajustar en Mapa".');
       if (showFeedback) {
@@ -516,6 +527,8 @@ export default function App() {
         // Ignorar lecturas antiguas que algunos navegadores emiten desde caché al iniciar watchPosition
         if (nowMs - fixTs > 25000 && userCoordsRef.current) return;
         const acc = Number(pos.coords.accuracy || 100);
+        // Bloquear routers Wi-Fi mal indexados en otro continente / VPN y estimaciones IP >500m
+        if (!isPlausibleForDeviceTimezone(pos.coords.longitude) || acc > MAX_ACCEPTABLE_ACCURACY_M) return;
         const candidate = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,

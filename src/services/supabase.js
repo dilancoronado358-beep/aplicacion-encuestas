@@ -5,7 +5,7 @@ import {
   getStatusConfig,
   enrichClassification,
 } from '../constants';
-import { isValidCoord } from './gpsEngine';
+import { isValidCoord, isPlausibleForDeviceTimezone, MAX_ACCEPTABLE_ACCURACY_M } from './gpsEngine';
 import { dataUrlToBlob } from './photoUtils';
 
 export const SUPABASE_URL = 'https://kvkqvjqbqkmupqawealh.supabase.co';
@@ -1041,6 +1041,10 @@ export const sendEncuestadorHeartbeat = async (
   const cleanLng = parseFloat(lng);
   const cleanAcc = Math.max(1, Math.round(parseFloat(accuracy || 15)));
 
+  // Bloquear estimaciones gruesas por IP (>500 m) o ubicaciones en otro continente por Wi-Fi/VPN
+  if (cleanAcc > MAX_ACCEPTABLE_ACCURACY_M) return false;
+  if (cleanAcc > 1 && !isPlausibleForDeviceTimezone(cleanLng)) return false;
+
   const nowMs = Date.now();
   const prev = lastHeartbeatState.get(cleanEmail);
 
@@ -1177,16 +1181,17 @@ export const fetchLiveEncuestadoresLocations = async () => {
 
           const updatedAt = new Date(r.updated_at || r.created_at || nowServerMs);
           const minutesDiff = (nowServerMs - updatedAt.getTime()) / (1000 * 60);
+          const accVal = r.accuracy != null ? parseFloat(r.accuracy) : null;
 
-          // Mostrar operadores activos en los últimos 20 minutos (tolerando leves desfases horarios)
-          if (minutesDiff <= 20) {
+          // Descartar estimaciones gruesas por IP (>500m) y mostrar operadores activos en los últimos 20 minutos
+          if (minutesDiff <= 20 && (accVal == null || accVal <= MAX_ACCEPTABLE_ACCURACY_M)) {
             map.set(emailKey, {
               id: r.id || r.email,
               email: r.email,
               nombre: r.nombre || r.email,
               lat,
               lng,
-              accuracy: r.accuracy != null ? parseFloat(r.accuracy) : null,
+              accuracy: accVal,
               updatedAt,
               minutesAgo: Math.max(0, Math.round(minutesDiff)),
               isOnline: minutesDiff <= 10,
