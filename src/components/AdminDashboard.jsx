@@ -4,7 +4,7 @@ import {
   UserPlus, Eye, EyeOff, Clock, Navigation, Home, X, Search,
   Layers, Compass, Upload, FileSpreadsheet,
   Trash2, Sliders, Crosshair, Map as MapIcon, Menu, Camera, Download,
-  PanelLeftClose, PanelLeftOpen, Calendar, RotateCcw, Tag
+  PanelLeftClose, PanelLeftOpen, Calendar, RotateCcw, Tag, Pencil
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import L from 'leaflet';
@@ -22,7 +22,8 @@ import {
   fetchEncuestadoresList,
   registerEncuestadorCloud,
   fetchLiveEncuestadoresLocations,
-  deleteAllSurveysCloud,
+  deleteSurveyCloud,
+  updateSurveyCloud,
   deleteEncuestadorCloud,
   saveFormConfigCloud,
   fetchFormConfigCloud,
@@ -39,6 +40,7 @@ import { isPhotoValue } from '../services/photoUtils';
 import { exportSurveysToExcel } from '../services/excelExport';
 import { FormBuilder } from './FormBuilder';
 import { AndroidDownloadButton } from './AndroidDownloadButton';
+import { EditSurveyModal } from './EditSurveyModal';
 import { notify, confirmAction } from './NotifyProvider';
 
 const DEFAULT_OPEN_CENTER = [-1.8312, -78.1834];
@@ -162,7 +164,8 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     () => formConfig?.showMapLegend !== false && (typeof window === 'undefined' || window.innerWidth > 640)
   );
   const [openClassificationsInBuilder, setOpenClassificationsInBuilder] = useState(false);
-  const [purging, setPurging] = useState(false);
+  const [editingSurvey, setEditingSurvey] = useState(null);
+  const [deletingSurveyId, setDeletingSurveyId] = useState(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => {
     try {
@@ -1366,35 +1369,71 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     }
   };
 
-  const handlePurgeAllData = async () => {
+  const handleDeleteSingleSurvey = async (record) => {
+    if (!record?.id) return;
+    const dateLabel = record.ts || record.created_at
+      ? new Date(record.ts || record.created_at).toLocaleString('es-EC', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+      : 'Sin fecha';
+
     const confirmed = await confirmAction({
-      category: 'ADMINISTRACIÓN DE BASE DE DATOS',
-      title: '¿Restablecer todos los registros capturados?',
-      message: 'Esta operación eliminará permanentemente los registros de campo almacenados en Supabase.',
+      category: 'REGISTRO MAESTRO DE DATOS',
+      title: `¿Eliminar el registro "${record.referencia || 'Punto Registrado'}"?`,
+      message: `Se eliminará permanentemente esta encuesta registrada por ${record.encuestador || 'Operador'} (${dateLabel}).`,
       details: [
-        'Sus preguntas y clasificaciones configuradas se conservarán intactas.',
-        'Todos los puntos del mapa y métricas volverán a cero.',
-        'Esta acción es irreversible.',
+        'Se borrará definitivamente de la base de datos en Supabase.',
+        'Dejará de aparecer en el mapa, las estadísticas y los reportes Excel.',
+        'Esta acción no se puede deshacer.',
       ],
-      confirmLabel: 'Restablecer a cero',
+      confirmLabel: 'Eliminar registro',
       danger: true,
     });
     if (!confirmed) return;
 
-    setPurging(true);
+    setDeletingSurveyId(record.id);
     try {
-      await deleteAllSurveysCloud();
-      latestCreatedAtRef.current = null;
-      setSurveys([]);
-      markersLayerRef.current?.clearLayers();
-      handleCloseDetail();
-      notify.success('Base restablecida', 'Todos los registros de campo fueron eliminados. Sus preguntas siguen activas.', { category: 'BASE DE DATOS' });
-    } catch (err) {
-      notify.error('Error al restablecer datos', err.message || 'Ocurrió un inconveniente al limpiar la base.', { category: 'BASE DE DATOS' });
+      const ok = await deleteSurveyCloud(record.id);
+      if (ok) {
+        setSurveys((prev) => prev.filter((item) => item.id !== record.id));
+        setSelectedPoint((prev) => (prev?.id === record.id ? null : prev));
+        notify.success(
+          'Registro eliminado',
+          `"${record.referencia || 'Punto Registrado'}" fue eliminado permanentemente.`,
+          { category: 'BASE DE DATOS' }
+        );
+      } else {
+        notify.error(
+          'No se pudo eliminar',
+          'Supabase rechazó la eliminación o no hubo conexión. Intente nuevamente.',
+          { category: 'BASE DE DATOS' }
+        );
+      }
     } finally {
-      setPurging(false);
-      await loadData();
+      setDeletingSurveyId(null);
     }
+  };
+
+  const handleSaveEditedSurvey = async (updatedRecord) => {
+    const res = await updateSurveyCloud(updatedRecord, formConfig);
+    if (res?.success && res.record) {
+      const normalized = {
+        ...res.record,
+        status: normalizeStatusKey(res.record.status || res.record.resultado_voto),
+      };
+      setSurveys((prev) => prev.map((item) => (item.id === normalized.id ? normalized : item)));
+      setSelectedPoint((prev) => (prev?.id === normalized.id ? normalized : prev));
+      notify.success(
+        'Registro actualizado',
+        `Se guardaron los cambios en "${normalized.referencia || 'Punto Registrado'}".`,
+        { category: 'BASE DE DATOS' }
+      );
+      return true;
+    }
+    notify.error(
+      'Error al guardar cambios',
+      res?.error || 'No se pudo actualizar el registro en Supabase.',
+      { category: 'BASE DE DATOS' }
+    );
+    return false;
   };
 
   const navItems = [
@@ -1618,20 +1657,6 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
           </button>
 
           <AndroidDownloadButton variant="sidebar" onActionDone={() => setMobileNavOpen(false)} />
-
-          <button
-            type="button"
-            onClick={() => {
-              setMobileNavOpen(false);
-              handlePurgeAllData();
-            }}
-            disabled={purging}
-            className="sidebar-nav-btn"
-            style={{ ...S.sidebarActionBtn, color: '#71717a' }}
-          >
-            <Trash2 size={14} color="#71717a" />
-            <span>{purging ? 'Restableciendo…' : 'Restablecer Registros'}</span>
-          </button>
         </div>
       </nav>
 
@@ -3192,12 +3217,26 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
                         <th style={{ ...S.th, textAlign: 'center' }}>Foto</th>
                         <th style={S.th}>Fecha / Hora</th>
                         <th style={{ ...S.th, textAlign: 'center' }}>Mapa</th>
+                        <th
+                          style={{
+                            ...S.th,
+                            textAlign: 'center',
+                            position: 'sticky',
+                            right: 0,
+                            zIndex: 12,
+                            background: '#fafafa',
+                            borderLeft: '1px solid #e4e4e7',
+                            boxShadow: '-4px 0 8px rgba(0,0,0,0.03)',
+                          }}
+                        >
+                          Acciones
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
                       {filteredTableSurveys.length === 0 ? (
                         <tr>
-                          <td colSpan={7 + activeQuestions.length} style={{ padding: 24, textAlign: 'center', color: '#71717a' }}>
+                          <td colSpan={8 + activeQuestions.length} style={{ padding: 24, textAlign: 'center', color: '#71717a' }}>
                             No se encontraron registros con los filtros actuales.
                           </td>
                         </tr>
@@ -3327,6 +3366,69 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
                                 ) : (
                                   <span style={{ color: '#a1a1aa', fontSize: '0.69rem' }}>Sin GPS</span>
                                 )}
+                              </td>
+                              <td
+                                style={{
+                                  ...S.td,
+                                  textAlign: 'center',
+                                  whiteSpace: 'nowrap',
+                                  position: 'sticky',
+                                  right: 0,
+                                  zIndex: 2,
+                                  background: idx % 2 === 0 ? '#ffffff' : '#fafafa',
+                                  borderLeft: '1px solid #eaecf0',
+                                  boxShadow: '-4px 0 8px rgba(0,0,0,0.03)',
+                                }}
+                              >
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingSurvey(s)}
+                                    title="Editar registro"
+                                    className="btn-secondary-hover"
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      height: 27,
+                                      padding: '0 8px',
+                                      borderRadius: 4,
+                                      border: '1px solid #d4d4d8',
+                                      background: '#ffffff',
+                                      color: '#18181b',
+                                      fontSize: '0.69rem',
+                                      fontWeight: 600,
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <Pencil size={11} />
+                                    <span>Editar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={deletingSurveyId === s.id}
+                                    onClick={() => handleDeleteSingleSurvey(s)}
+                                    title="Eliminar registro"
+                                    aria-label={`Eliminar ${s.referencia || 'registro'}`}
+                                    className="btn-secondary-hover"
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      width: 27,
+                                      height: 27,
+                                      padding: 0,
+                                      borderRadius: 4,
+                                      border: '1px solid #d4d4d8',
+                                      background: '#ffffff',
+                                      color: '#52525b',
+                                      cursor: deletingSurveyId === s.id ? 'wait' : 'pointer',
+                                      opacity: deletingSurveyId === s.id ? 0.5 : 1,
+                                    }}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -3757,6 +3859,14 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
           </div>
         )}
       </AnimatePresence>
+      {editingSurvey && (
+        <EditSurveyModal
+          record={editingSurvey}
+          formConfig={formConfig}
+          onSave={handleSaveEditedSurvey}
+          onClose={() => setEditingSurvey(null)}
+        />
+      )}
     </div>
   );
 }

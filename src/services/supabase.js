@@ -1353,6 +1353,68 @@ export const fetchLiveEncuestadoresLocations = async () => {
   return Array.from(map.values());
 };
 
+export const deleteSurveyCloud = async (id) => {
+  if (!id) return false;
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/encuestas?id=eq.${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        signal: controller.signal,
+      }
+    );
+    clearTimeout(timeoutId);
+    syncClockFromHeaders(res);
+    return res.ok;
+  } catch (e) {
+    console.warn('Error al eliminar registro individual en Supabase:', e);
+    return false;
+  }
+};
+
+export const updateSurveyCloud = async (record, formConfig = {}) => {
+  if (!record?.id) {
+    return { success: false, error: 'El registro no tiene un identificador válido.' };
+  }
+  try {
+    const resolvedRecord = await resolveRecordPhotos(record);
+    const payload = formatSurveyForSupabase(resolvedRecord, formConfig);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/encuestas?id=eq.${encodeURIComponent(record.id)}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      }
+    );
+    clearTimeout(timeoutId);
+    syncClockFromHeaders(res);
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      return { success: false, error: errTxt || `Error HTTP ${res.status}` };
+    }
+    const updatedRows = await res.json().catch(() => []);
+    const unpacked =
+      Array.isArray(updatedRows) && updatedRows[0]
+        ? unpackSurveyFromSupabase(updatedRows[0])
+        : { ...resolvedRecord };
+    return { success: true, record: unpacked };
+  } catch (e) {
+    console.warn('Error al actualizar registro en Supabase:', e);
+    return { success: false, error: e?.message || 'Error de conexión al guardar cambios.' };
+  }
+};
+
 export const deleteAllSurveysCloud = async () => {
   try {
     const res = await fetch(
