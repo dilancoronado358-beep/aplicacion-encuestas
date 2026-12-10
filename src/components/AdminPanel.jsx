@@ -43,7 +43,7 @@ export function AdminPanel({
   const loadCloud = async () => {
     setLoadingCloud(true);
     setCloudError(null);
-    const data = await fetchCloudSurveys();
+    const data = await fetchCloudSurveys({ pageSize: 20, maxRows: 200, concurrency: 3 });
     if (data) setCloudSurveys(data);
     else setCloudError('No se pudo conectar a la nube.');
     setLoadingCloud(false);

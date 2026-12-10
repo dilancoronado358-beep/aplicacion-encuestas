@@ -272,7 +272,7 @@ export default function App() {
           : `Se subieron ${uploadedNow} registros guardados sin conexión al centro de control ENSING.`,
         { category: 'SINCRONIZACIÓN' }
       );
-      fetchCloudSurveys().then((cloud) => {
+      fetchCloudSurveys({ pageSize: 20, maxRows: 40, concurrency: 2 }).then((cloud) => {
         if (Array.isArray(cloud)) {
           saveOfflineRecentCache(cloud);
         }
@@ -297,7 +297,7 @@ export default function App() {
 
       if (navigator.onLine) {
         refreshFormSchema({ silent: true });
-        const cloud = await fetchCloudSurveys();
+        const cloud = await fetchCloudSurveys({ pageSize: 20, maxRows: 60, concurrency: 2 });
         if (!active) return;
 
         if (Array.isArray(cloud)) {

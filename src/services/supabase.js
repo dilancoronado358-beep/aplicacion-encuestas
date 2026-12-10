@@ -650,13 +650,14 @@ export const unpackSurveyFromSupabase = (raw) => {
   };
 };
 
-export const checkSurveyExistsByClientId = async (clientId) => {
+export const checkSurveyExistsByClientId = async (clientId, ts = null) => {
   if (!clientId) return false;
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6500);
+    const tsFilter = ts ? `&ts=eq.${encodeURIComponent(ts)}` : '';
     const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/encuestas?select=id&conoce_candidato=like.*${encodeURIComponent(clientId)}*&limit=1`,
+      `${SUPABASE_URL}/rest/v1/encuestas?select=id${tsFilter}&conoce_candidato=like.*${encodeURIComponent(clientId)}*&limit=1`,
       {
         method: 'GET',
         headers: {
@@ -681,7 +682,7 @@ export const uploadSurvey = async (record, statusLabels = {}, { checkDuplicate =
   }
   try {
     if (checkDuplicate && record?.client_id) {
-      const alreadyUploaded = await checkSurveyExistsByClientId(record.client_id);
+      const alreadyUploaded = await checkSurveyExistsByClientId(record.client_id, record.ts);
       if (alreadyUploaded) return true;
     }
 
@@ -727,42 +728,187 @@ export const uploadSurveysBatch = async (records, statusLabels = {}) => {
   }
 };
 
-export const fetchCloudSurveys = async () => {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return null;
-  }
+const isRealSurveyRow = (s) =>
+  s &&
+  s.tipo_visita !== SYSTEM_FORM_CONFIG_TYPE &&
+  s.candidato !== SYSTEM_FORM_CONFIG_TAG &&
+  s.candidato !== 'GPS_TRACKING' &&
+  s.tipo_visita !== 'posicion_encuestador';
+
+const parseTotalFromContentRange = (headerVal) => {
+  if (!headerVal || typeof headerVal !== 'string') return null;
+  const slashIdx = headerVal.indexOf('/');
+  if (slashIdx === -1) return null;
+  const total = parseInt(headerVal.slice(slashIdx + 1), 10);
+  return isNaN(total) ? null : total;
+};
+
+/**
+ * Descarga una página pequeña de encuestas con reducción automática del tamaño del bloque
+ * si PostgreSQL devuelve statement timeout (57014) por múltiples fotografías pesadas.
+ */
+const fetchSurveyPageSafe = async (offset, limit, { extraQuery = '', withCount = false, timeoutMs = 15000 } = {}) => {
+  const url = `${SUPABASE_URL}/rest/v1/encuestas?select=*${extraQuery}&order=created_at.desc&limit=${limit}&offset=${offset}`;
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/encuestas?select=*&order=created_at.desc`, {
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const reqHeaders = {
+      apikey: SUPABASE_KEY,
+      Authorization: `Bearer ${SUPABASE_KEY}`,
+      ...(withCount ? { Prefer: 'count=exact' } : {}),
+    };
+    const res = await fetch(url, {
       method: 'GET',
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-      },
+      headers: reqHeaders,
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
     syncClockFromHeaders(res);
-    if (!res.ok) {
-      console.warn('Error fetching cloud records, status:', res.status);
-      return null;
+
+    if (res.ok) {
+      const rows = await res.json();
+      const total = withCount ? parseTotalFromContentRange(res.headers.get('content-range')) : null;
+      return { ok: true, rows: Array.isArray(rows) ? rows : [], total };
     }
-    const data = await res.json();
-    if (!Array.isArray(data)) return [];
-    return data
-      .filter(
-        (s) =>
-          s.tipo_visita !== SYSTEM_FORM_CONFIG_TYPE &&
-          s.candidato !== SYSTEM_FORM_CONFIG_TAG &&
-          s.candidato !== 'GPS_TRACKING' &&
-          s.tipo_visita !== 'posicion_encuestador'
-      )
-      .map(unpackSurveyFromSupabase);
+
+    // Si el bloque fue demasiado pesado (HTTP 500/504 por timeout) y podemos subdividirlo, dividir en 2 mitades
+    if ((res.status === 500 || res.status === 504 || res.status === 502) && limit > 6) {
+      const half = Math.max(5, Math.floor(limit / 2));
+      const firstHalf = await fetchSurveyPageSafe(offset, half, { extraQuery, withCount, timeoutMs });
+      if (!firstHalf.ok) return firstHalf;
+      if (firstHalf.rows.length < half) {
+        return firstHalf;
+      }
+      const secondHalf = await fetchSurveyPageSafe(offset + half, limit - half, {
+        extraQuery,
+        withCount: false,
+        timeoutMs,
+      });
+      return {
+        ok: true,
+        rows: [...firstHalf.rows, ...(secondHalf.ok ? secondHalf.rows : [])],
+        total: firstHalf.total,
+      };
+    }
+
+    console.warn('Error fetching survey page:', res.status, offset, limit);
+    return { ok: false, rows: [], total: null };
   } catch (e) {
-    console.warn('Error consultando registros en la nube:', e);
+    if (limit > 6) {
+      const half = Math.max(5, Math.floor(limit / 2));
+      const firstHalf = await fetchSurveyPageSafe(offset, half, { extraQuery, withCount, timeoutMs });
+      if (firstHalf.ok) {
+        const secondHalf =
+          firstHalf.rows.length < half
+            ? { ok: true, rows: [] }
+            : await fetchSurveyPageSafe(offset + half, limit - half, {
+                extraQuery,
+                withCount: false,
+                timeoutMs,
+              });
+        return {
+          ok: true,
+          rows: [...firstHalf.rows, ...(secondHalf.ok ? secondHalf.rows : [])],
+          total: firstHalf.total,
+        };
+      }
+    }
+    console.warn('Error de red en página de registros:', offset, e);
+    return { ok: false, rows: [], total: null };
+  }
+};
+
+/**
+ * Carga paginada y resistente de todos los registros de encuestas en Supabase.
+ * - Usa bloques pequeños (20 registros por petición) para evitar el error 57014 (statement timeout)
+ *   cuando existen decenas o cientos de registros con fotografías adjuntas.
+ * - Soporta onProgress({ loaded, total, records }) para mostrar datos progresivamente en tiempo real.
+ */
+export const fetchCloudSurveys = async ({
+  pageSize = 20,
+  maxRows = 2000,
+  concurrency = 3,
+  onProgress = null,
+} = {}) => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return null;
   }
+
+  const first = await fetchSurveyPageSafe(0, pageSize, { withCount: true });
+  if (!first.ok) {
+    return null;
+  }
+
+  const allRaw = [...first.rows];
+  const totalExpected = first.total != null ? Math.min(first.total, maxRows) : null;
+
+  const emitProgress = () => {
+    if (typeof onProgress === 'function') {
+      const unpacked = allRaw.filter(isRealSurveyRow).map(unpackSurveyFromSupabase);
+      onProgress({
+        loaded: allRaw.length,
+        total: totalExpected || allRaw.length,
+        records: unpacked,
+      });
+    }
+  };
+  emitProgress();
+
+  // Si ya llegaron menos filas que pageSize, ya tenemos toda la tabla
+  if (first.rows.length < pageSize || allRaw.length >= maxRows) {
+    return allRaw.filter(isRealSurveyRow).map(unpackSurveyFromSupabase);
+  }
+
+  // Si Supabase reportó el total exacto en Content-Range, descargamos las páginas restantes en lotes controlados
+  if (totalExpected != null && totalExpected > pageSize) {
+    const offsets = [];
+    for (let off = pageSize; off < totalExpected; off += pageSize) {
+      offsets.push(off);
+    }
+
+    for (let i = 0; i < offsets.length; i += concurrency) {
+      const batch = offsets.slice(i, i + concurrency);
+      const results = await Promise.all(
+        batch.map((off) => fetchSurveyPageSafe(off, Math.min(pageSize, totalExpected - off)))
+      );
+      results.forEach((r) => {
+        if (r.ok && r.rows.length > 0) {
+          allRaw.push(...r.rows);
+        }
+      });
+      emitProgress();
+    }
+  } else {
+    // Fallback secuencial si el servidor no devolvió Content-Range
+    let offset = pageSize;
+    while (offset < maxRows) {
+      const next = await fetchSurveyPageSafe(offset, pageSize);
+      if (!next.ok || next.rows.length === 0) break;
+      allRaw.push(...next.rows);
+      emitProgress();
+      if (next.rows.length < pageSize) break;
+      offset += pageSize;
+    }
+  }
+
+  return allRaw.filter(isRealSurveyRow).map(unpackSurveyFromSupabase);
+};
+
+/**
+ * Consulta incremental ultraligera: solo trae registros creados después de `sinceCreatedAt`.
+ * Evita re-descargar decenas de MB cada 10 segundos en el panel administrador.
+ */
+export const fetchNewCloudSurveysSince = async (sinceCreatedAt) => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+  if (!sinceCreatedAt) {
+    return fetchCloudSurveys();
+  }
+  const extraQuery = `&created_at=gt.${encodeURIComponent(sinceCreatedAt)}`;
+  const res = await fetchSurveyPageSafe(0, 25, { extraQuery, timeoutMs: 12000 });
+  if (!res.ok) return null;
+  return res.rows.filter(isRealSurveyRow).map(unpackSurveyFromSupabase);
 };
 
 /**

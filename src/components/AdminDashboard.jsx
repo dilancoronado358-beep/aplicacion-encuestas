@@ -18,6 +18,7 @@ import {
 } from '../constants';
 import {
   fetchCloudSurveys,
+  fetchNewCloudSurveysSince,
   fetchEncuestadoresList,
   registerEncuestadorCloud,
   fetchLiveEncuestadoresLocations,
@@ -110,7 +111,10 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
   const [surveys, setSurveys] = useState([]);
   const [encuestadores, setEncuestadores] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadProgress, setLoadProgress] = useState(null);
   const [lastUpdated, setLastUpdated] = useState(new Date());
+  const isFetchingRef = useRef(false);
+  const latestCreatedAtRef = useRef(null);
 
   // Filtros mapa
   const [filterStatus, setFilterStatus] = useState('all');
@@ -222,48 +226,112 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     }
   }, [mapLabelableQuestions, mapLabelField]);
 
-  const loadData = async ({ silent = false } = {}) => {
-    if (!silent) setLoading(true);
-    const [cloudSurveys, encList, cloudForm] = await Promise.all([
-      fetchCloudSurveys(),
-      fetchEncuestadoresList(),
-      fetchFormConfigCloud(),
-    ]);
-
-    if (cloudForm && onFormConfigChange) {
-      onFormConfigChange(cloudForm);
-    }
-
-    if (Array.isArray(cloudSurveys)) {
-      const seen = new Set();
-      const unique = [];
-      cloudSurveys.forEach((s) => {
-        const key = s.client_id
-          ? `cid_${s.client_id}`
-          : s.id
-            ? String(s.id)
-            : `${s.encuestador}_${s.ts}_${s.referencia}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        unique.push({
-          ...s,
-          status: normalizeStatusKey(s.status || s.resultado_voto),
-        });
+  const dedupAndSortSurveys = (list = []) => {
+    const seen = new Set();
+    const unique = [];
+    list.forEach((s) => {
+      if (!s) return;
+      const key = s.client_id
+        ? `cid_${s.client_id}`
+        : s.id
+          ? String(s.id)
+          : `${s.encuestador}_${s.ts}_${s.referencia}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      unique.push({
+        ...s,
+        status: normalizeStatusKey(s.status || s.resultado_voto),
       });
-      setSurveys(unique);
-    } else if (!silent) {
-      setSurveys([]);
+    });
+    return unique.sort(
+      (a, b) =>
+        new Date(b.created_at || b.ts || 0).getTime() -
+        new Date(a.created_at || a.ts || 0).getTime()
+    );
+  };
+
+  const loadData = async ({ silent = false } = {}) => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    if (!silent) {
+      setLoading(true);
+      setLoadProgress(null);
     }
 
-    if (encList) setEncuestadores(encList);
-    setLastUpdated(new Date());
-    if (!silent) setLoading(false);
+    try {
+      // Sondeo silencioso incremental: solo descarga registros nuevos creados después del más reciente
+      if (silent && latestCreatedAtRef.current) {
+        const [newRows, encList, cloudForm] = await Promise.all([
+          fetchNewCloudSurveysSince(latestCreatedAtRef.current),
+          fetchEncuestadoresList(),
+          fetchFormConfigCloud(),
+        ]);
+
+        if (cloudForm && onFormConfigChange) {
+          onFormConfigChange(cloudForm);
+        }
+        if (Array.isArray(newRows) && newRows.length > 0) {
+          setSurveys((prev) => {
+            const merged = dedupAndSortSurveys([...newRows, ...prev]);
+            const newest = merged.find((r) => r.created_at)?.created_at;
+            if (newest) latestCreatedAtRef.current = newest;
+            return merged;
+          });
+        }
+        if (encList) setEncuestadores(encList);
+        setLastUpdated(new Date());
+        return;
+      }
+
+      // Carga completa paginada con entrega progresiva (evita timeout 57014 con cientos de fotos)
+      const [cloudSurveys, encList, cloudForm] = await Promise.all([
+        fetchCloudSurveys({
+          pageSize: 20,
+          concurrency: 3,
+          onProgress: ({ loaded, total, records }) => {
+            setLoadProgress({ loaded, total });
+            if (Array.isArray(records) && records.length > 0) {
+              setSurveys((prev) => dedupAndSortSurveys(prev.length > records.length ? [...records, ...prev] : records));
+            }
+          },
+        }),
+        fetchEncuestadoresList(),
+        fetchFormConfigCloud(),
+      ]);
+
+      if (cloudForm && onFormConfigChange) {
+        onFormConfigChange(cloudForm);
+      }
+
+      if (Array.isArray(cloudSurveys)) {
+        const unique = dedupAndSortSurveys(cloudSurveys);
+        setSurveys(unique);
+        const newest = unique.find((r) => r.created_at)?.created_at || null;
+        latestCreatedAtRef.current = newest;
+      } else if (!silent) {
+        // Nunca borrar los registros ya cargados en pantalla ante un corte temporal de red
+        notify.warning(
+          'Conexión lenta con la base de datos',
+          'No se pudieron actualizar todos los registros ahora. Pulse "Actualizar" nuevamente en unos segundos.',
+          { category: 'BASE DE DATOS' }
+        );
+      }
+
+      if (encList) setEncuestadores(encList);
+      setLastUpdated(new Date());
+    } finally {
+      isFetchingRef.current = false;
+      if (!silent) {
+        setLoading(false);
+        setLoadProgress(null);
+      }
+    }
   };
 
   useEffect(() => {
     loadData();
     document.body.classList.add('admin-view');
-    const bgSync = setInterval(() => loadData({ silent: true }), 10000);
+    const bgSync = setInterval(() => loadData({ silent: true }), 12000);
     return () => {
       clearInterval(bgSync);
       document.body.classList.remove('admin-view');
@@ -1316,6 +1384,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     setPurging(true);
     try {
       await deleteAllSurveysCloud();
+      latestCreatedAtRef.current = null;
       setSurveys([]);
       markersLayerRef.current?.clearLayers();
       handleCloseDetail();
@@ -1815,7 +1884,9 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
               title="Actualizar registros"
             >
               <RefreshCw size={12} className={loading ? 'spin' : ''} />
-              <span className="hide-mobile">Actualizar</span>
+              <span className="hide-mobile">
+                {loading && loadProgress ? `Cargando ${loadProgress.loaded}/${loadProgress.total}` : 'Actualizar'}
+              </span>
             </button>
 
             <button
