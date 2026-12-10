@@ -43,7 +43,7 @@ export const dataUrlToBlob = (dataUrl) => {
  * Comprime un archivo de imagen (cámara o galería) usando Canvas HTML5.
  * Mantiene proporción, reduce peso a ~60-120 KB y genera JPEG universal.
  */
-export const compressImageFile = (file, { maxDimension = 1150, quality = 0.72 } = {}) => {
+export const compressImageFile = (file, { maxDimension = 960, quality = 0.65 } = {}) => {
   return new Promise((resolve, reject) => {
     if (!file) {
       reject(new Error('No se seleccionó ningún archivo.'));
@@ -77,9 +77,9 @@ export const compressImageFile = (file, { maxDimension = 1150, quality = 0.72 } 
           ctx.drawImage(img, 0, 0, width, height);
 
           let dataUrl = canvas.toDataURL('image/jpeg', quality);
-          // Si aún supera ~190 KB, aplicar una segunda pasada más compacta
-          if (estimateDataUrlKB(dataUrl) > 190) {
-            dataUrl = canvas.toDataURL('image/jpeg', 0.56);
+          // Si aún supera ~110 KB, aplicar una segunda pasada más compacta
+          if (estimateDataUrlKB(dataUrl) > 110) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.5);
           }
 
           resolve({
@@ -101,7 +101,7 @@ export const compressImageFile = (file, { maxDimension = 1150, quality = 0.72 } 
 /**
  * Captura un fotograma en alta nitidez desde un elemento <video> de cámara en vivo.
  */
-export const captureVideoFrame = (videoEl, { maxDimension = 1150, quality = 0.76 } = {}) => {
+export const captureVideoFrame = (videoEl, { maxDimension = 960, quality = 0.68 } = {}) => {
   if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) {
     throw new Error('La cámara aún no está lista para capturar.');
   }

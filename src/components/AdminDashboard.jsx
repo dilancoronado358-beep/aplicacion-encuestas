@@ -37,6 +37,7 @@ import {
   MAX_ACCEPTABLE_ACCURACY_M,
 } from '../services/gpsEngine';
 import { isPhotoValue } from '../services/photoUtils';
+import { saveAdminSurveysCache, getAdminSurveysCache } from '../services/offlineStore';
 import { exportSurveysToExcel } from '../services/excelExport';
 import { FormBuilder } from './FormBuilder';
 import { AndroidDownloadButton } from './AndroidDownloadButton';
@@ -182,7 +183,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       const next = !prev;
       try {
         localStorage.setItem('ensing_sidebar_open', String(next));
-      } catch {}
+      } catch { }
       return next;
     });
   };
@@ -215,7 +216,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     setMapLabelField(nextKey);
     try {
       localStorage.setItem('ensing_map_label_field', nextKey);
-    } catch {}
+    } catch { }
   };
 
   useEffect(() => {
@@ -253,7 +254,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     );
   };
 
-  const loadData = async ({ silent = false } = {}) => {
+  const loadData = async ({ silent = false, includeMeta = false } = {}) => {
     if (isFetchingRef.current) return;
     isFetchingRef.current = true;
     if (!silent) {
@@ -262,13 +263,13 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     }
 
     try {
-      // Sondeo silencioso incremental: solo descarga registros nuevos creados después del más reciente
+      // Sondeo silencioso incremental: solo descarga registros nuevos creados después del más reciente (<5 KB)
       if (silent && latestCreatedAtRef.current) {
-        const [newRows, encList, cloudForm] = await Promise.all([
-          fetchNewCloudSurveysSince(latestCreatedAtRef.current),
-          fetchEncuestadoresList(),
-          fetchFormConfigCloud(),
-        ]);
+        const tasks = [fetchNewCloudSurveysSince(latestCreatedAtRef.current)];
+        if (includeMeta) {
+          tasks.push(fetchEncuestadoresList(), fetchFormConfigCloud());
+        }
+        const [newRows, encList, cloudForm] = await Promise.all(tasks);
 
         if (cloudForm && onFormConfigChange) {
           onFormConfigChange(cloudForm);
@@ -278,6 +279,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
             const merged = dedupAndSortSurveys([...newRows, ...prev]);
             const newest = merged.find((r) => r.created_at)?.created_at;
             if (newest) latestCreatedAtRef.current = newest;
+            saveAdminSurveysCache(merged);
             return merged;
           });
         }
@@ -309,6 +311,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
       if (Array.isArray(cloudSurveys)) {
         const unique = dedupAndSortSurveys(cloudSurveys);
         setSurveys(unique);
+        saveAdminSurveysCache(unique);
         const newest = unique.find((r) => r.created_at)?.created_at || null;
         latestCreatedAtRef.current = newest;
       } else if (!silent) {
@@ -332,11 +335,46 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
   };
 
   useEffect(() => {
-    loadData();
+    let active = true;
     document.body.classList.add('admin-view');
-    const bgSync = setInterval(() => loadData({ silent: true }), 12000);
+
+    const initAdmin = async () => {
+      // 1. Hidratar al instante desde caché local IndexedDB para evitar re-descargar toda la tabla en cada recarga
+      const cached = await getAdminSurveysCache();
+      if (!active) return;
+
+      if (cached?.records?.length > 0) {
+        const uniqueCached = dedupAndSortSurveys(cached.records);
+        setSurveys(uniqueCached);
+        const newest = uniqueCached.find((r) => r.created_at)?.created_at || null;
+        latestCreatedAtRef.current = newest;
+        setLoading(false);
+        // 2. Traer solo registros nuevos desde el último guardado + metadatos de equipo/formulario
+        loadData({ silent: true, includeMeta: true });
+      } else {
+        loadData();
+      }
+    };
+
+    initAdmin();
+
+    // Sondeo incremental liviano cada 25 s (pausado automáticamente si la pestaña no está visible)
+    const bgSync = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadData({ silent: true, includeMeta: false });
+    }, 25000);
+
+    const onVisChange = () => {
+      if (!document.hidden && latestCreatedAtRef.current) {
+        loadData({ silent: true, includeMeta: false });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+
     return () => {
+      active = false;
       clearInterval(bgSync);
+      document.removeEventListener('visibilitychange', onVisChange);
       document.body.classList.remove('admin-view');
     };
   }, []);
@@ -421,7 +459,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
               mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], zoom);
             }
           },
-          () => {},
+          () => { },
           { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
         );
       }
@@ -525,7 +563,7 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
           setShowGeoJSON(true);
           try {
             localStorage.setItem('ensing_custom_geojson', JSON.stringify(parsed));
-          } catch {}
+          } catch { }
           setTimeout(() => {
             if (geojsonLayerRef.current && mapInstanceRef.current) {
               const b = geojsonLayerRef.current.getBounds();
@@ -791,18 +829,24 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     }
   }, [surveys, filterStatus, filterEncuestador, statusConfig, formConfig, mapLabelField]);
 
-  // Sondeo de operadores en vivo cada 4 segundos
+  // Sondeo de operadores en vivo cada 15 segundos (pausado en segundo plano para ahorrar Egress)
   useEffect(() => {
     let mounted = true;
     const poll = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const locs = await fetchLiveEncuestadoresLocations();
       if (mounted && locs) setLiveEncuestadores(locs);
     };
     poll();
-    const timer = setInterval(poll, 4000);
+    const timer = setInterval(poll, 15000);
+    const onVis = () => {
+      if (!document.hidden) poll();
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
       mounted = false;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
     };
   }, []);
 
@@ -1393,7 +1437,11 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
     try {
       const ok = await deleteSurveyCloud(record.id);
       if (ok) {
-        setSurveys((prev) => prev.filter((item) => item.id !== record.id));
+        setSurveys((prev) => {
+          const next = prev.filter((item) => item.id !== record.id);
+          saveAdminSurveysCache(next);
+          return next;
+        });
         setSelectedPoint((prev) => (prev?.id === record.id ? null : prev));
         notify.success(
           'Registro eliminado',
@@ -1419,7 +1467,11 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
         ...res.record,
         status: normalizeStatusKey(res.record.status || res.record.resultado_voto),
       };
-      setSurveys((prev) => prev.map((item) => (item.id === normalized.id ? normalized : item)));
+      setSurveys((prev) => {
+        const next = prev.map((item) => (item.id === normalized.id ? normalized : item));
+        saveAdminSurveysCache(next);
+        return next;
+      });
       setSelectedPoint((prev) => (prev?.id === normalized.id ? normalized : prev));
       notify.success(
         'Registro actualizado',
@@ -2159,170 +2211,170 @@ export function AdminDashboard({ user, formConfig, onFormConfigChange, onLogout,
 
               {/* Controles de Mapa */}
               <div className="map-controls-bar custom-scrollbar">
-              {[
-                { id: 'satellite', label: 'Satélite HD', Icon: Home },
-                { id: 'google', label: 'Mapa', Icon: MapIcon },
-                { id: 'osm', label: 'Calles', Icon: Layers },
-              ].map(({ id, label, Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setMapStyle(id)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    padding: '5px 9px',
-                    borderRadius: 3,
-                    border: mapStyle === id ? '1px solid #d4d4d8' : '1px solid transparent',
-                    background: mapStyle === id ? '#f4f4f5' : 'transparent',
-                    color: mapStyle === id ? '#18181b' : '#71717a',
-                    fontSize: '0.71rem',
-                    fontWeight: mapStyle === id ? 700 : 500,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <Icon size={12} />
-                  <span>{label}</span>
-                </button>
-              ))}
-
-              <div style={{ width: 1, height: 18, background: '#e4e4e7', margin: '0 2px' }} />
-
-              <button
-                type="button"
-                onClick={() => setShowEncuestadores(!showEncuestadores)}
-                title={
-                  anomalousLiveEncuestadores.length > 0
-                    ? `${anomalousLiveEncuestadores.length} señal(es) anómala(s) de Wi-Fi/VPN en otro continente filtrada(s)`
-                    : 'Mostrar u ocultar operadores en vivo'
-                }
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 9px',
-                  borderRadius: 2,
-                  border: `1px solid ${showEncuestadores ? '#09090b' : '#d4d4d8'}`,
-                  background: showEncuestadores ? '#f4f4f5' : '#ffffff',
-                  color: showEncuestadores ? '#09090b' : '#71717a',
-                  fontSize: '0.71rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                <span style={{ width: 6, height: 6, borderRadius: '50%', background: showEncuestadores ? '#09090b' : '#a1a1aa' }} />
-                <span>En Vivo ({visibleLiveEncuestadores.length})</span>
-              </button>
-
-              {customGeoJSON ? (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                {[
+                  { id: 'satellite', label: 'Satélite HD', Icon: Home },
+                  { id: 'google', label: 'Mapa', Icon: MapIcon },
+                  { id: 'osm', label: 'Calles', Icon: Layers },
+                ].map(({ id, label, Icon }) => (
                   <button
+                    key={id}
                     type="button"
-                    onClick={() => setShowGeoJSON(!showGeoJSON)}
+                    onClick={() => setMapStyle(id)}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
                       gap: 5,
                       padding: '5px 9px',
-                      borderRadius: 2,
-                      border: `1px solid ${showGeoJSON ? '#09090b' : '#d4d4d8'}`,
-                      background: showGeoJSON ? '#f4f4f5' : '#ffffff',
-                      color: showGeoJSON ? '#09090b' : '#71717a',
+                      borderRadius: 3,
+                      border: mapStyle === id ? '1px solid #d4d4d8' : '1px solid transparent',
+                      background: mapStyle === id ? '#f4f4f5' : 'transparent',
+                      color: mapStyle === id ? '#18181b' : '#71717a',
                       fontSize: '0.71rem',
-                      fontWeight: 600,
+                      fontWeight: mapStyle === id ? 700 : 500,
                       cursor: 'pointer',
                     }}
                   >
-                    <span>GeoJSON ({customGeoJSON.features.length})</span>
+                    <Icon size={12} />
+                    <span>{label}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleRemoveGeoJSON}
-                    title="Quitar capa GeoJSON"
-                    style={{ background: 'transparent', border: 'none', color: '#52525b', cursor: 'pointer', padding: 4, display: 'flex' }}
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              ) : (
+                ))}
+
+                <div style={{ width: 1, height: 18, background: '#e4e4e7', margin: '0 2px' }} />
+
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Cargar capa opcional de zonas (.geojson / .json)"
+                  onClick={() => setShowEncuestadores(!showEncuestadores)}
+                  title={
+                    anomalousLiveEncuestadores.length > 0
+                      ? `${anomalousLiveEncuestadores.length} señal(es) anómala(s) de Wi-Fi/VPN en otro continente filtrada(s)`
+                      : 'Mostrar u ocultar operadores en vivo'
+                  }
                   style={{
                     display: 'flex',
                     alignItems: 'center',
                     gap: 5,
                     padding: '5px 9px',
                     borderRadius: 2,
-                    border: '1px solid #d4d4d8',
-                    background: '#ffffff',
-                    color: '#27272a',
+                    border: `1px solid ${showEncuestadores ? '#09090b' : '#d4d4d8'}`,
+                    background: showEncuestadores ? '#f4f4f5' : '#ffffff',
+                    color: showEncuestadores ? '#09090b' : '#71717a',
                     fontSize: '0.71rem',
                     fontWeight: 600,
                     cursor: 'pointer',
                   }}
                 >
-                  <Upload size={12} />
-                  <span>GeoJSON</span>
+                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: showEncuestadores ? '#09090b' : '#a1a1aa' }} />
+                  <span>En Vivo ({visibleLiveEncuestadores.length})</span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                onClick={() => setShowLegendOverlay((v) => !v)}
-                title={showLegendOverlay ? 'Ocultar cuadro de clasificación' : 'Mostrar cuadro de clasificación'}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 9px',
-                  borderRadius: 2,
-                  border: `1px solid ${showLegendOverlay ? '#09090b' : '#d4d4d8'}`,
-                  background: showLegendOverlay ? '#f4f4f5' : '#ffffff',
-                  color: showLegendOverlay ? '#09090b' : '#71717a',
-                  fontSize: '0.71rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                {showLegendOverlay ? <Eye size={12} /> : <EyeOff size={12} />}
-                <span>Leyenda</span>
-              </button>
+                {customGeoJSON ? (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <button
+                      type="button"
+                      onClick={() => setShowGeoJSON(!showGeoJSON)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        padding: '5px 9px',
+                        borderRadius: 2,
+                        border: `1px solid ${showGeoJSON ? '#09090b' : '#d4d4d8'}`,
+                        background: showGeoJSON ? '#f4f4f5' : '#ffffff',
+                        color: showGeoJSON ? '#09090b' : '#71717a',
+                        fontSize: '0.71rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <span>GeoJSON ({customGeoJSON.features.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRemoveGeoJSON}
+                      title="Quitar capa GeoJSON"
+                      style={{ background: 'transparent', border: 'none', color: '#52525b', cursor: 'pointer', padding: 4, display: 'flex' }}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    title="Cargar capa opcional de zonas (.geojson / .json)"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '5px 9px',
+                      borderRadius: 2,
+                      border: '1px solid #d4d4d8',
+                      background: '#ffffff',
+                      color: '#27272a',
+                      fontSize: '0.71rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Upload size={12} />
+                    <span>GeoJSON</span>
+                  </button>
+                )}
 
-              <button
-                type="button"
-                onClick={handleLocateAdmin}
-                title="Mi ubicación GPS"
-                style={{
-                  background: '#fafafa',
-                  border: '1px solid #d4d4d8',
-                  borderRadius: 2,
-                  padding: '5px 7px',
-                  color: '#09090b',
-                  cursor: 'pointer',
-                  display: 'flex',
-                }}
-              >
-                <Crosshair size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={handleFitAllData}
-                title="Ajustar vista a todos los registros"
-                style={{
-                  background: '#fafafa',
-                  border: '1px solid #d4d4d8',
-                  borderRadius: 2,
-                  padding: '5px 7px',
-                  color: '#09090b',
-                  cursor: 'pointer',
-                  display: 'flex',
-                }}
-              >
-                <Navigation size={13} />
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setShowLegendOverlay((v) => !v)}
+                  title={showLegendOverlay ? 'Ocultar cuadro de clasificación' : 'Mostrar cuadro de clasificación'}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '5px 9px',
+                    borderRadius: 2,
+                    border: `1px solid ${showLegendOverlay ? '#09090b' : '#d4d4d8'}`,
+                    background: showLegendOverlay ? '#f4f4f5' : '#ffffff',
+                    color: showLegendOverlay ? '#09090b' : '#71717a',
+                    fontSize: '0.71rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {showLegendOverlay ? <Eye size={12} /> : <EyeOff size={12} />}
+                  <span>Leyenda</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleLocateAdmin}
+                  title="Mi ubicación GPS"
+                  style={{
+                    background: '#fafafa',
+                    border: '1px solid #d4d4d8',
+                    borderRadius: 2,
+                    padding: '5px 7px',
+                    color: '#09090b',
+                    cursor: 'pointer',
+                    display: 'flex',
+                  }}
+                >
+                  <Crosshair size={13} />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleFitAllData}
+                  title="Ajustar vista a todos los registros"
+                  style={{
+                    background: '#fafafa',
+                    border: '1px solid #d4d4d8',
+                    borderRadius: 2,
+                    padding: '5px 7px',
+                    color: '#09090b',
+                    cursor: 'pointer',
+                    display: 'flex',
+                  }}
+                >
+                  <Navigation size={13} />
+                </button>
               </div>
             </div>
 

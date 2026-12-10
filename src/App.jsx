@@ -31,7 +31,7 @@ import { isPhotoValue } from './services/photoUtils';
 import {
   uploadSurvey,
   sendEncuestadorHeartbeat,
-  fetchCloudSurveys,
+  fetchCloudSurveysLight,
   fetchFormConfigCloud,
   getCachedFormConfig,
 } from './services/supabase';
@@ -272,7 +272,7 @@ export default function App() {
           : `Se subieron ${uploadedNow} registros guardados sin conexión al centro de control ENSING.`,
         { category: 'SINCRONIZACIÓN' }
       );
-      fetchCloudSurveys({ pageSize: 20, maxRows: 40, concurrency: 2 }).then((cloud) => {
+      fetchCloudSurveysLight({ maxRows: 120 }).then((cloud) => {
         if (Array.isArray(cloud)) {
           saveOfflineRecentCache(cloud);
         }
@@ -297,7 +297,7 @@ export default function App() {
 
       if (navigator.onLine) {
         refreshFormSchema({ silent: true });
-        const cloud = await fetchCloudSurveys({ pageSize: 20, maxRows: 60, concurrency: 2 });
+        const cloud = await fetchCloudSurveysLight({ maxRows: 120 });
         if (!active) return;
 
         if (Array.isArray(cloud)) {
@@ -543,13 +543,14 @@ export default function App() {
     );
 
     const intervalId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const cur = userCoordsRef.current;
       const isDesktopAdminView = config?.rol === 'admin' && !adminInFieldMode;
       const isCoarseNetwork = cur?.source === 'network' && Number(cur?.accuracy || 999) > 120;
       if (cur && isValidCoord(cur.lat, cur.lng) && config?.email && !(isDesktopAdminView && isCoarseNetwork)) {
         sendEncuestadorHeartbeat(config.email, config.name, cur.lat, cur.lng, cur.accuracy);
       }
-    }, 12000);
+    }, 20000);
 
     return () => {
       navigator.geolocation.clearWatch(watchId);

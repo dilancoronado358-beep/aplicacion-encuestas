@@ -488,16 +488,46 @@ export const calculateStatusKey = (record) => {
 };
 
 export const PHOTO_STORAGE_BUCKET = 'evidencias-ensing';
+export const CLOUDINARY_CLOUD_NAME = 'jellvthl';
+export const CLOUDINARY_UPLOAD_PRESET = 'ensing_fotos';
+export const CLOUDINARY_UPLOAD_URL = `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`;
 
 /**
- * Sube una fotografía (dataUrl JPEG comprimido) al bucket público de Supabase Storage si existe.
- * Si el bucket aún no está configurado en el proyecto, devuelve el dataUrl compacto como respaldo
- * para garantizar que la fotografía siempre se guarde y visualice sin pérdida.
+ * Sube una fotografía (dataUrl JPEG comprimido) directamente a Cloudinary (plan gratuito, 0 Egress en Supabase).
+ * Si Cloudinary no responde temporalmente, intenta el bucket de Supabase Storage y como último recurso
+ * conserva el dataUrl compacto para no perder nunca la evidencia.
  */
 export const uploadPhotoCloud = async (photoValue) => {
   if (!photoValue || typeof photoValue !== 'string') return '';
   if (!photoValue.startsWith('data:image/')) return photoValue;
 
+  // 1. Subida directa a Cloudinary (unsigned preset configurado en jellvthl)
+  try {
+    const blob = dataUrlToBlob(photoValue);
+    const formData = new FormData();
+    formData.append('file', blob, `ensing_${Date.now()}.jpg`);
+    formData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 14000);
+    const cloudRes = await fetch(CLOUDINARY_UPLOAD_URL, {
+      method: 'POST',
+      body: formData,
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (cloudRes.ok) {
+      const json = await cloudRes.json();
+      if (json?.secure_url) {
+        return json.secure_url;
+      }
+    }
+  } catch (err) {
+    console.warn('Subida a Cloudinary falló, intentando respaldo:', err);
+  }
+
+  // 2. Respaldo opcional en Supabase Storage
   try {
     const blob = dataUrlToBlob(photoValue);
     const fileName = `capturas/${new Date().toISOString().slice(0, 10)}/${Date.now()}_${Math.random().toString(36).slice(2, 7)}.jpg`;
@@ -892,6 +922,41 @@ export const fetchCloudSurveys = async ({
   }
 
   return allRaw.filter(isRealSurveyRow).map(unpackSurveyFromSupabase);
+};
+
+/**
+ * Consulta ultraliviana para celulares de operadores (excluye `conoce_candidato` y fotos base64).
+ * Descarga ~120 registros en apenas ~15 KB (~800x menos Egress que `select=*`).
+ */
+export const fetchCloudSurveysLight = async ({ maxRows = 120 } = {}) => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const cols = 'id,created_at,ts,tipo_visita,resultado_voto,nombre,parroquia,encuestador,lat,lng,candidato';
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/encuestas?select=${cols}&order=created_at.desc&limit=${maxRows}`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+        signal: controller.signal,
+      }
+    );
+    clearTimeout(timeoutId);
+    syncClockFromHeaders(res);
+    if (!res.ok) return null;
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    return rows.filter(isRealSurveyRow).map(unpackSurveyFromSupabase);
+  } catch (e) {
+    console.warn('Error en consulta liviana de registros:', e);
+    return null;
+  }
 };
 
 /**

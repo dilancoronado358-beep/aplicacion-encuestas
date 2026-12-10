@@ -6,7 +6,7 @@ import {
 import { motion } from 'framer-motion';
 import { getClassificationsList, normalizeStatusKey } from '../constants';
 import { HBar } from './UI';
-import { fetchCloudSurveys } from '../services/supabase';
+import { fetchCloudSurveysLight } from '../services/supabase';
 
 const todayKey = () => new Date().toISOString().slice(0, 10);
 const countToday = (list) => list.filter((s) => (s.ts || s.created_at)?.startsWith(todayKey())).length;
@@ -43,7 +43,7 @@ export function AdminPanel({
   const loadCloud = async () => {
     setLoadingCloud(true);
     setCloudError(null);
-    const data = await fetchCloudSurveys({ pageSize: 20, maxRows: 200, concurrency: 3 });
+    const data = await fetchCloudSurveysLight({ maxRows: 200 });
     if (data) setCloudSurveys(data);
     else setCloudError('No se pudo conectar a la nube.');
     setLoadingCloud(false);

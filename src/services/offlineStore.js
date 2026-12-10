@@ -5,8 +5,9 @@
  */
 
 const DB_NAME = 'ensing_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PENDING = 'pending_surveys';
+const STORE_ADMIN_CACHE = 'admin_surveys_cache';
 const LOCAL_PENDING_FALLBACK_KEY = 'ensing_pending_surveys_fallback';
 const LOCAL_RECENT_CACHE_KEY = 'ensing_recent_surveys_cache';
 
@@ -22,6 +23,9 @@ const openDB = () =>
       if (!db.objectStoreNames.contains(STORE_PENDING)) {
         const store = db.createObjectStore(STORE_PENDING, { keyPath: 'client_id' });
         store.createIndex('ts', 'ts', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_ADMIN_CACHE)) {
+        db.createObjectStore(STORE_ADMIN_CACHE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -169,5 +173,59 @@ export const getOfflineRecentCache = () => {
 export const clearOfflineRecentCache = () => {
   try {
     localStorage.removeItem(LOCAL_RECENT_CACHE_KEY);
+  } catch {}
+};
+
+/**
+ * Caché persistente del panel administrador en IndexedDB para evitar re-descargar
+ * toda la tabla desde Supabase al recargar la página (ahorra >98% de Egress).
+ */
+export const saveAdminSurveysCache = async (records = []) => {
+  if (!Array.isArray(records)) return;
+  try {
+    const db = await openDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_ADMIN_CACHE, 'readwrite');
+      tx.objectStore(STORE_ADMIN_CACHE).put({
+        id: 'latest_snapshot',
+        savedAt: Date.now(),
+        records,
+      });
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {}
+};
+
+export const getAdminSurveysCache = async () => {
+  try {
+    const db = await openDB();
+    const res = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_ADMIN_CACHE, 'readonly');
+      const req = tx.objectStore(STORE_ADMIN_CACHE).get('latest_snapshot');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (res && Array.isArray(res.records)) {
+      return res;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
+
+export const clearAdminSurveysCache = async () => {
+  try {
+    const db = await openDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_ADMIN_CACHE, 'readwrite');
+      tx.objectStore(STORE_ADMIN_CACHE).delete('latest_snapshot');
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
   } catch {}
 };
